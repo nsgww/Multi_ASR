@@ -125,8 +125,13 @@ def apply_role_overrides(config: AppConfig) -> AppConfig:
         return model_dir
 
     updates = 0
+    online_engine = os.getenv("ONLINE_ASR_ENGINE", "paraformer").strip().lower()
     model_dir = pick(ROLE_STREAMING_ASR)
-    if model_dir is not None and model_dir != paraformer.model_dir:
+    if online_engine == "zipformer":
+        if model_dir is not None and model_dir != models.online_model_dir:
+            models = replace(models, online_model_dir=model_dir)
+            updates += 1
+    elif model_dir is not None and model_dir != paraformer.model_dir:
         paraformer = replace(paraformer, model_dir=model_dir)
         updates += 1
     model_dir = pick(ROLE_QWEN3_ASR)

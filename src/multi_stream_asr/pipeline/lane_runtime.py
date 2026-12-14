@@ -296,21 +296,53 @@ class LaneRuntime:
             self._text_corrector = None
             self._rescore_recognizer = None
         else:
-            paraformer = self.app_config.paraformer
-            self._online_worker = OnlineConsumerWorker(
-                name=f"asr-lane-{self.lane.stream_id}-paraformer-consumer",
-                factory=lambda: SherpaParaformerRecognizer(
-                    paraformer.model_dir,
-                    num_threads=paraformer.num_threads,
-                    sample_rate=paraformer.sample_rate,
-                    feature_dim=paraformer.feature_dim,
-                    provider=paraformer.provider,
-                    encoder_file=paraformer.encoder_file,
-                    decoder_file=paraformer.decoder_file,
-                ),
-            )
-            self._online_recognizer = await self._online_worker.wait_until_loaded()
-            self._offline_recognizer = None
+            online_engine = os.getenv("ONLINE_ASR_ENGINE", "paraformer").strip().lower()
+            if online_engine == "zipformer":
+                provider_config = write_zipformer_provider_config(
+                    model_dir=self.app_config.models.online_model_dir,
+                    stream_id=self.lane.stream_id,
+                    lanes=self.app_config.lanes,
+                )
+                if self.app_config.hotwords_online:
+                    hotwords_bpe, hotwords = resolve_sherpa_hotwords(
+                        self.app_config.hotwords_file,
+                        self.app_config.models.online_model_dir / "tokens.txt",
+                    )
+                else:
+                    hotwords_bpe, hotwords = None, load_hotwords(
+                        self.app_config.hotwords_file
+                    )
+                self._online_worker = OnlineConsumerWorker(
+                    name=f"asr-lane-{self.lane.stream_id}-zipformer-consumer",
+                    factory=lambda: ZipformerRecognizer(
+                        self.app_config.models.online_model_dir,
+                        self.app_config.endpoint,
+                        provider_config=provider_config,
+                        hotwords_file=hotwords_bpe,
+                        hotwords_score=self.app_config.hotwords_score,
+                    ),
+                )
+                self._online_recognizer = await self._online_worker.wait_until_loaded()
+                self._offline_recognizer = Qwen3AsrClient(
+                    shared=self.app_config.shared_qwen,
+                    hotwords=tuple(hotwords),
+                )
+            else:
+                paraformer = self.app_config.paraformer
+                self._online_worker = OnlineConsumerWorker(
+                    name=f"asr-lane-{self.lane.stream_id}-paraformer-consumer",
+                    factory=lambda: SherpaParaformerRecognizer(
+                        paraformer.model_dir,
+                        num_threads=paraformer.num_threads,
+                        sample_rate=paraformer.sample_rate,
+                        feature_dim=paraformer.feature_dim,
+                        provider=paraformer.provider,
+                        encoder_file=paraformer.encoder_file,
+                        decoder_file=paraformer.decoder_file,
+                    ),
+                )
+                self._online_recognizer = await self._online_worker.wait_until_loaded()
+                self._offline_recognizer = None
             self._text_corrector = (
                 CscClient(self.app_config.csc)
                 if self.app_config.csc.enabled
