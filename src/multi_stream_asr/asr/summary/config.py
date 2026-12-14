@@ -2,9 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
+
+# 纯口语填充/无意义噪声整行（预处理时过滤，避免浪费 ctx 与带偏小模型）
+_FILLER_LINE_RE = re.compile(
+    r"^[嗯啊哦呃额哼唉哎嘿嘻咳啧哈呵嘛呢吧呀啦哇喂\s，。？！、：；,.?!;…—-]+$"
+)
+# 识别常见说话人前缀：[张三] 内容 / [S1] 内容 / 张三：内容 / S1: 内容
+_SPEAKER_LINE_RE = re.compile(
+    r"^(?:\[([^\[\]\n]{1,24})\]\s*|([\u4e00-\u9fa5A-Za-z0-9_]{1,16})[：:]\s*)(.+)$"
+)
 
 
 DEFAULT_SUMMARY_PROMPT_TEMPLATE = """\
@@ -15,12 +25,12 @@ DEFAULT_SUMMARY_PROMPT_TEMPLATE = """\
 让读者快速掌握音频在讲什么、关键观点、完整要点与结论。
 
 要求：
-1. 只基于原文，不得补充或推测
+1. 只基于原文，不得补充、推测或篡改数字、日期与专有名词
 2. 必须归纳总结，不逐句复述，去除口语、重复、无意义填充
 3. 抓取核心信息：主题、关键观点、发生了什么、讨论了什么
-4. 保留关键事实：人名、品牌、事项、结论、决定、问题、时间
+4. 保留关键事实：人名、品牌、事项、结论、决定、问题、时间；若原文含说话人标签（如张三/S1），关键观点与待办请保留发言人
 5. 若原文有编号方法/步骤/清单，必须完整保留全部条目，每条只用一句短话
-6. 全文控制在 500-800 字，优先短句列表，不要长段落
+6. 优先短句列表、不要长段落；长内容控制在 500-800 字，短内容按实际信息量精炼输出，绝不凑字数
 7. 商业合作/广告植入如有，单独用一条简要说明，不要当成会议待办
 
 输出格式：
@@ -42,8 +52,8 @@ DEFAULT_CHUNK_PROMPT_TEMPLATE = """\
 你是语音内容摘要助手。这是长音频的其中一段转写，请只总结本段。
 
 要求：
-1. 只基于本段原文，不得补充或推测
-2. 用短句要点列表，去掉口语和重复
+1. 只基于本段原文，不得补充、推测或篡改数字与专有名词
+2. 用短句要点列表，去掉口语和重复；若含说话人标签，保留关键结论的发言人
 3. 若本段出现编号方法/步骤，保留编号与要点（一句一条）
 4. 本段摘要控制在 250 字以内，不要写主题/结论套话
 
@@ -61,11 +71,11 @@ DEFAULT_MERGE_PROMPT_TEMPLATE = """\
 
 要求：
 1. 只基于分段摘要，不得补充或推测
-2. 去重合并，保持时间/逻辑顺序
+2. 去重合并（注意消除相邻分段重叠部分的重复要点），保持时间/逻辑顺序
 3. 编号方法、步骤、清单必须完整保留，不得因合并而丢掉后半段
-4. 去除口语、重复与互相矛盾的冗余表述
+4. 去除口语、重复与互相矛盾的冗余表述，保留关键发言人、数字与结论
 5. 商业合作/广告植入如有，单独一条简要说明
-6. 全文控制在 500-800 字
+6. 长内容控制在 500-800 字，短内容精炼输出不凑字数
 7. 输出结构：主题、核心观点、要点、结论、其他（如有）
 
 分段摘要：
@@ -100,8 +110,10 @@ class SummaryConfig:
     presence_penalty: float | None = None
     # 单次 LLM 请求超时（秒）。边端 CPU 解码慢，但应远小于“假死”
     timeout: int = 240
-    # 分块粒度：越大块数越少、总轮次越少（边端更重要）
-    max_input_chars: int = 10000
+    # 分块粒度：需与 ctx_size 匹配，避免超上下文触发 400 或被静默截断
+    max_input_chars: int = 6000
+    # 相邻分块尾部按行重叠字符数，保护跨块编号清单与完整语义
+    chunk_overlap_chars: int = 200
     # 终稿/单段全文摘要的最大生成长度；边端 ~15-20 tok/s，768≈40s
     max_tokens: int = 768
     # 分段摘要更短，加快 map 阶段；<=0 表示复用 max_tokens
@@ -132,6 +144,24 @@ class SummaryConfig:
             return self.base_url
         return f"http://{self.host}:{self.port}"
 
+    @property
+    def effective_max_input_chars(self) -> int:
+        """结合 ctx_size 与 max_tokens 计算输入安全字符上限，避免撑爆上下文窗。"""
+        configured = max(500, int(self.max_input_chars))
+        if self.provider != "llama" or self.ctx_size <= 0:
+            return configured
+        # 预留 prompt 模板 + 输出预算 + 安全余量（Qwen3.5 中文保守按 1.05 字/token）
+        prompt_overhead_tokens = max(
+            450,
+            len(self.system_prompt or self.prompt_template) // 2 + 128,
+        )
+        available_tokens = max(
+            512,
+            self.ctx_size - max(self.max_tokens, 256) - prompt_overhead_tokens,
+        )
+        safe_chars = max(500, int(available_tokens * 1.05))
+        return min(configured, safe_chars)
+
     def build_prompt(
         self,
         text: str,
@@ -140,7 +170,7 @@ class SummaryConfig:
         partial: bool = False,
     ) -> str:
         # 有 system prompt 时（会议助理类微调模型），user 消息只放转写原文
-        clipped = text[: self.max_input_chars]
+        clipped = text[: self.effective_max_input_chars]
         if self.system_prompt:
             return clipped
         if partial:
@@ -161,7 +191,7 @@ class SummaryConfig:
             for idx, part in enumerate(partials, start=1)
             if part and part.strip()
         )
-        clipped = numbered[: self.max_input_chars]
+        clipped = numbered[: self.effective_max_input_chars]
         if self.system_prompt:
             return (
                 "请将以下分段摘要合并为一份完整总结，保留全部要点且去重：\n\n"
@@ -192,23 +222,109 @@ class SummaryConfig:
         return f"{instruction}\n\n{template}"
 
 
-def split_transcript_chunks(text: str, max_chars: int) -> list[str]:
-    """按行优先切分转写，保证每块不超过 max_chars，全文不丢弃。"""
+def preprocess_transcript_for_summary(
+    text: str,
+    *,
+    max_merged_turn_chars: int = 240,
+) -> str:
+    """面向 2B 摘要模型的转写轻量清洗与同说话人连续短句归并。
+
+    - 过滤纯语气词/空标点噪声行；
+    - 去除相邻完全重复的转写行；
+    - 合并同一说话人连续发言到自然段落（减少冗余标签 token、避免模型逐句复述）。
+    """
+    if not text or not text.strip():
+        return ""
+
+    cleaned_entries: list[tuple[str | None, str]] = []
+    prev_body = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        speaker: str | None = None
+        body = line
+        m = _SPEAKER_LINE_RE.match(line)
+        if m:
+            speaker = (m.group(1) or m.group(2) or "").strip()
+            body = m.group(3).strip()
+        if not body or _FILLER_LINE_RE.match(body):
+            continue
+        if body == prev_body and (
+            not cleaned_entries or cleaned_entries[-1][0] == speaker
+        ):
+            continue
+        prev_body = body
+
+        if (
+            speaker is not None
+            and cleaned_entries
+            and cleaned_entries[-1][0] == speaker
+            and len(cleaned_entries[-1][1]) + len(body) + 1 <= max_merged_turn_chars
+        ):
+            prev_spk, prev_txt = cleaned_entries[-1]
+            sep = "" if prev_txt.endswith(("。", "！", "？", "，", "；", ".", "!", "?")) else "，"
+            cleaned_entries[-1] = (prev_spk, f"{prev_txt}{sep}{body}")
+        else:
+            cleaned_entries.append((speaker, body))
+
+    if not cleaned_entries:
+        return text.strip()
+
+    out_lines: list[str] = []
+    for speaker, body in cleaned_entries:
+        if speaker is not None:
+            out_lines.append(f"{speaker}：{body}")
+        else:
+            out_lines.append(body)
+    return "\n".join(out_lines)
+
+
+def split_transcript_chunks(
+    text: str,
+    max_chars: int,
+    *,
+    overlap_chars: int = 0,
+) -> list[str]:
+    """按行优先切分转写，保证每块不超过 max_chars，全文不丢弃；支持按行尾部重叠。"""
     normalized = text.strip()
     if not normalized:
         return []
     if max_chars <= 0 or len(normalized) <= max_chars:
         return [normalized]
 
+    effective_overlap = max(0, min(int(overlap_chars), max_chars // 6))
     lines = normalized.splitlines()
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
 
-    def flush() -> None:
+    def take_tail_overlap(buf: list[str]) -> tuple[list[str], int]:
+        if effective_overlap <= 0 or not buf:
+            return [], 0
+        tail: list[str] = []
+        total = 0
+        for item in reversed(buf):
+            if not item:
+                continue
+            item_cost = len(item) + (1 if tail else 0)
+            if tail and total + item_cost > effective_overlap:
+                break
+            if not tail and len(item) > effective_overlap:
+                break
+            tail.append(item)
+            total += item_cost
+        tail.reverse()
+        return tail, total
+
+    def flush(*, carry_overlap: bool) -> None:
         nonlocal current, current_len
-        if current:
-            chunks.append("\n".join(current).strip())
+        if not current:
+            return
+        chunks.append("\n".join(current).strip())
+        if carry_overlap:
+            current, current_len = take_tail_overlap(current)
+        else:
             current = []
             current_len = 0
 
@@ -218,19 +334,29 @@ def split_transcript_chunks(text: str, max_chars: int) -> list[str]:
         piece = line if line else ""
         add_len = len(piece) + (1 if current else 0)
         if piece and len(piece) > max_chars:
-            flush()
-            for start in range(0, len(piece), max_chars):
+            flush(carry_overlap=False)
+            step = max(1, max_chars - effective_overlap)
+            start = 0
+            while start < len(piece):
                 chunks.append(piece[start : start + max_chars])
+                if start + max_chars >= len(piece):
+                    break
+                start += step
             continue
         if current and current_len + add_len > max_chars:
-            flush()
-            add_len = len(piece)
+            flush(carry_overlap=True)
+            add_len = len(piece) + (1 if current else 0)
+            # 若重叠行加上当前行仍超出 max_chars，放弃本轮重叠避免死循环
+            if current and current_len + add_len > max_chars:
+                current = []
+                current_len = 0
+                add_len = len(piece)
         if not piece and not current:
             continue
         current.append(piece)
         current_len += add_len
 
-    flush()
+    flush(carry_overlap=False)
     return [c for c in chunks if c]
 
 
@@ -268,6 +394,7 @@ def load_summary_config(path: str | Path | None = None) -> SummaryConfig:
         "presence_penalty",
         "timeout",
         "max_input_chars",
+        "chunk_overlap_chars",
         "max_tokens",
         "chunk_max_tokens",
         "min_text_chars",

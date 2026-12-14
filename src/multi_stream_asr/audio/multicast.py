@@ -5,6 +5,7 @@ import logging
 import socket
 import struct
 import subprocess
+import threading
 import time
 from collections.abc import AsyncIterator
 import numpy as np
@@ -115,9 +116,11 @@ class MulticastAudioSource(AudioSource):
         self._queue: asyncio.Queue[np.ndarray | None] = asyncio.Queue(maxsize=100)
         self._buffer = np.asarray([], dtype=np.float32)
         self._socket: socket.socket | None = None
+        self._sock_lock = threading.Lock()
         self._mreqs: list[bytes] = []
         self._joined_ifs: list[str] = []
-        self._receive_task: asyncio.Task[None] | None = None
+        self._receive_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
         self._paused = False
         self._stopped = False
         self._frame_index = 0
@@ -131,8 +134,16 @@ class MulticastAudioSource(AudioSource):
     async def prepare(self) -> None:
         self._stopped = False
         self._paused = False
+        self._stop_event.clear()
         await asyncio.to_thread(self._join_group_sync, self.group, self.port)
-        self._receive_task = asyncio.create_task(self._receive_loop())
+        loop = asyncio.get_running_loop()
+        self._receive_thread = threading.Thread(
+            target=self._receive_worker,
+            args=(loop,),
+            name=f"mcast-recv-{self.group}-{self.port}",
+            daemon=True,
+        )
+        self._receive_thread.start()
 
     def _join_targets(self) -> list[tuple[str, str, int]]:
         ifaces = _list_iface_ipv4()
@@ -147,12 +158,13 @@ class MulticastAudioSource(AudioSource):
         return [("any", "0.0.0.0", 0)]
 
     def _join_group_sync(self, group: str, port: int) -> None:
-        if self._socket is not None:
-            self._drop_memberships()
-            self._socket.close()
-            self._socket = None
+        with self._sock_lock:
+            if self._socket is not None:
+                self._drop_memberships()
+                self._socket.close()
+                self._socket = None
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
@@ -235,11 +247,12 @@ class MulticastAudioSource(AudioSource):
                 + (f": {last_err}" if last_err else "")
             )
 
-        # sm-sdk style: blocking socket with short timeout + executor recv.
-        sock.settimeout(1.0)
-        self._socket = sock
-        self._mreqs = mreqs
-        self._joined_ifs = joined
+        # sm-sdk style: blocking socket with short timeout + dedicated worker thread.
+        sock.settimeout(0.5)
+        with self._sock_lock:
+            self._socket = sock
+            self._mreqs = mreqs
+            self._joined_ifs = joined
         _logger.info(
             "joined multicast %s:%d memberships=%s",
             group,
@@ -259,14 +272,15 @@ class MulticastAudioSource(AudioSource):
         self._mreqs = []
         self._joined_ifs = []
 
-    def _maybe_send_heartbeat(self) -> None:
-        if self.heartbeat_interval <= 0 or self._socket is None:
+    def _maybe_send_heartbeat(self, sock: socket.socket | None = None) -> None:
+        target_sock = sock if sock is not None else self._socket
+        if self.heartbeat_interval <= 0 or target_sock is None:
             return
         now = time.time()
         if now - self._last_heartbeat < self.heartbeat_interval:
             return
         try:
-            self._socket.sendto(HEARTBEAT_PAYLOAD, (self.group, self.port))
+            target_sock.sendto(HEARTBEAT_PAYLOAD, (self.group, self.port))
             self._last_heartbeat = now
             self.heartbeats_sent += 1
             if self.heartbeats_sent == 1 or self.heartbeats_sent % 12 == 0:
@@ -279,30 +293,36 @@ class MulticastAudioSource(AudioSource):
         except OSError as exc:
             _logger.warning("multicast heartbeat send failed: %s", exc)
 
-    def _recv_one(self) -> bytes | None:
-        """Blocking recv used inside a worker thread (sm-sdk pattern)."""
-        assert self._socket is not None
+    def _enqueue_frame(self, frame: np.ndarray) -> None:
         try:
-            data, _addr = self._socket.recvfrom(self.packet_bytes * 2)
-            return data
-        except socket.timeout:
-            return None
-        except OSError:
-            if not self._stopped:
-                _logger.exception("multicast recvfrom error")
-            return None
+            self._queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            _logger.warning("multicast audio queue full; dropping frame")
 
-    async def _receive_loop(self) -> None:
-        loop = asyncio.get_running_loop()
-        while not self._stopped:
-            if self._paused or self._socket is None:
-                await asyncio.sleep(0.05)
+    def _receive_worker(self, loop: asyncio.AbstractEventLoop) -> None:
+        """在专用线程内完成 UDP 收包 + Speex 48k→16k 重采样 + 凑满 100ms 帧。
+
+        把投递主事件循环的频率从 150 包/秒/路降到 10 帧/秒/路，
+        同时避免重采样与拼接占用主进程 asyncio 线程。
+        """
+        while not self._stopped and not self._stop_event.is_set():
+            with self._sock_lock:
+                sock = self._socket
+            if self._paused or sock is None:
+                self._stop_event.wait(0.05)
                 continue
-            self._maybe_send_heartbeat()
-            data = await loop.run_in_executor(None, self._recv_one)
-            if data is None:
+
+            self._maybe_send_heartbeat(sock)
+            try:
+                data, _addr = sock.recvfrom(self.packet_bytes * 2)
+            except socket.timeout:
                 continue
-            if self._paused:
+            except OSError:
+                if not self._stopped and not self._stop_event.is_set():
+                    _logger.exception("multicast recvfrom error")
+                continue
+
+            if self._paused or self._stopped:
                 continue
 
             if len(data) != self.packet_bytes:
@@ -343,9 +363,9 @@ class MulticastAudioSource(AudioSource):
                 self._buffer = self._buffer[self._samples_per_frame :]
                 self.frames_emitted += 1
                 try:
-                    self._queue.put_nowait(frame)
-                except asyncio.QueueFull:
-                    _logger.warning("multicast audio queue full; dropping frame")
+                    loop.call_soon_threadsafe(self._enqueue_frame, frame)
+                except RuntimeError:
+                    return
 
     async def frames(self) -> AsyncIterator[AudioFrame]:
         while True:
@@ -370,16 +390,15 @@ class MulticastAudioSource(AudioSource):
 
     async def stop(self) -> None:
         self._stopped = True
-        if self._receive_task is not None and not self._receive_task.done():
-            self._receive_task.cancel()
-            try:
-                await self._receive_task
-            except asyncio.CancelledError:
-                pass
-        if self._socket is not None:
-            self._drop_memberships()
-            self._socket.close()
-            self._socket = None
+        self._stop_event.set()
+        with self._sock_lock:
+            if self._socket is not None:
+                self._drop_memberships()
+                self._socket.close()
+                self._socket = None
+        if self._receive_thread is not None and self._receive_thread.is_alive():
+            await asyncio.to_thread(self._receive_thread.join, 2.0)
+        self._receive_thread = None
         try:
             self._queue.put_nowait(None)
         except asyncio.QueueFull:

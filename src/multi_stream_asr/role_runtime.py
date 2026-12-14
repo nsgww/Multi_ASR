@@ -34,6 +34,7 @@ ROLE_KWS = "kws"
 ROLE_OFFLINE_ASR = "offline-asr"
 ROLE_SPEAKER = "speaker"
 ROLE_LLM_SUMMARY = "llm-summary"
+ROLE_TEXT_CORRECTION = "text-correction"
 
 _MODEL_SUFFIXES = (".gguf", ".onnx")
 
@@ -103,6 +104,10 @@ def apply_role_overrides(config: AppConfig) -> AppConfig:
         return config
 
     models = config.models
+    paraformer = config.paraformer
+    vad = config.vad
+    csc = config.csc
+    rescore = config.rescore
     vad_model_dir = config.vad_model_dir
     offline_asr_model_dir = config.offline_asr_model_dir
     kws = config.kws
@@ -121,21 +126,25 @@ def apply_role_overrides(config: AppConfig) -> AppConfig:
 
     updates = 0
     model_dir = pick(ROLE_STREAMING_ASR)
-    if model_dir is not None and model_dir != models.online_model_dir:
-        models = replace(models, online_model_dir=model_dir)
+    if model_dir is not None and model_dir != paraformer.model_dir:
+        paraformer = replace(paraformer, model_dir=model_dir)
         updates += 1
     model_dir = pick(ROLE_QWEN3_ASR)
     if model_dir is not None and model_dir != models.offline_model_dir:
         models = replace(models, offline_model_dir=model_dir)
         updates += 1
     model_dir = pick(ROLE_VAD)
-    if model_dir is not None and model_dir != vad_model_dir:
-        vad_model_dir = model_dir
+    if model_dir is not None and model_dir != vad.model_dir:
+        vad = replace(vad, model_dir=model_dir)
         updates += 1
     model_dir = pick(ROLE_OFFLINE_ASR)
     if model_dir is not None and model_dir != offline_asr_model_dir:
         offline_asr_model_dir = model_dir
         updates += 1
+    if model_dir is not None:
+        if model_dir != rescore.model_dir or not rescore.enabled:
+            rescore = replace(rescore, model_dir=model_dir, enabled=True)
+            updates += 1
     model_dir = pick(ROLE_KWS)
     if model_dir is not None and model_dir != kws.model_dir:
         kws = replace(kws, model_dir=model_dir)
@@ -148,11 +157,21 @@ def apply_role_overrides(config: AppConfig) -> AppConfig:
             speaker = replace(speaker, model_path=onnx)
             updates += 1
 
+    model_dir = pick(ROLE_TEXT_CORRECTION)
+    if model_dir is not None:
+        if model_dir != csc.model_dir or not csc.enabled:
+            csc = replace(csc, model_dir=model_dir, enabled=True)
+            updates += 1
+
     if updates == 0:
         return config
     return replace(
         config,
         models=models,
+        paraformer=paraformer,
+        vad=vad,
+        csc=csc,
+        rescore=rescore,
         vad_model_dir=vad_model_dir,
         offline_asr_model_dir=offline_asr_model_dir,
         kws=kws,

@@ -9,17 +9,56 @@ from typing import Any
 
 import httpx
 
-from multi_stream_asr.asr.summary.config import SummaryConfig, split_transcript_chunks
+from multi_stream_asr.asr.summary.config import (
+    SummaryConfig,
+    preprocess_transcript_for_summary,
+    split_transcript_chunks,
+)
 
 _logger = logging.getLogger(__name__)
 
 DEFAULT_MIN_TEMPERATURE = 0.25
 DEFAULT_MAX_TEMPERATURE = 0.5
 
-_THINK_RE = re.compile(
-    r"<think>.*?</think>|<think>.*?</think>",
-    flags=re.DOTALL | re.IGNORECASE,
-)
+# 同时剥离完整 <think>...</think> 与 max_tokens 耗尽时未闭合的 <think>... 尾部
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
+_NO_THINK_LEAK_RE = re.compile(r"^\s*/no_think\s*", flags=re.IGNORECASE)
+_SUMMARY_REPEAT_RE = re.compile(r"(.)\1{11,}|(.{3,30}?)\2{3,}")
+_LINE_NORM_RE = re.compile(r"[\s\-*•0-9.、，。？！：；:]+")
+
+
+def _has_summary_repetition(text: str) -> bool:
+    """检测 2B 摘要模型偶发的单字/短语复读循环或大量重复要点行。"""
+    if not text:
+        return False
+    if _SUMMARY_REPEAT_RE.search(text) is not None:
+        return True
+    lines = [
+        _LINE_NORM_RE.sub("", ln)
+        for ln in text.splitlines()
+        if len(_LINE_NORM_RE.sub("", ln)) >= 6
+    ]
+    if len(lines) >= 6:
+        unique_count = len(set(lines))
+        if (len(lines) - unique_count) / len(lines) >= 0.40:
+            return True
+    return False
+
+
+def _dedupe_summary_lines(text: str) -> str:
+    """复读重试仍残留重复要点时的轻量去重兜底。"""
+    seen: set[str] = set()
+    kept: list[str] = []
+    for raw_line in text.splitlines():
+        norm = _LINE_NORM_RE.sub("", raw_line)
+        if len(norm) >= 6:
+            if norm in seen:
+                continue
+            seen.add(norm)
+        kept.append(raw_line)
+    cleaned = "\n".join(kept).strip()
+    return cleaned or text.strip()
 
 
 @dataclass(frozen=True)
@@ -64,12 +103,18 @@ class SummaryClient:
         min_temperature: float = DEFAULT_MIN_TEMPERATURE,
         max_temperature: float = DEFAULT_MAX_TEMPERATURE,
         regenerate: bool = False,
+        realtime: bool = False,
     ) -> SummaryResult:
-        if not text or len(text.strip()) < self._config.min_text_chars:
+        min_chars = (
+            max(self._config.min_text_chars, self._config.realtime_min_chars)
+            if realtime
+            else self._config.min_text_chars
+        )
+        if not text or len(text.strip()) < min_chars:
             return SummaryResult(
                 summary="",
                 provider="skipped",
-                reason=f"transcript too short (< {self._config.min_text_chars} chars)",
+                reason=f"transcript too short (< {min_chars} chars)",
             )
 
         if self._config.provider in ("skipped", "disabled") or not self._config.enabled:
@@ -79,8 +124,9 @@ class SummaryClient:
                 reason="summary is disabled",
             )
 
+        cleaned_text = preprocess_transcript_for_summary(text)
         if self._config.provider == "local":
-            local = self._local_summary(text)
+            local = self._local_summary(cleaned_text or text)
             return SummaryResult(
                 summary=local,
                 provider="local",
@@ -96,7 +142,12 @@ class SummaryClient:
             regenerate=regenerate,
         )
 
-        chunks = split_transcript_chunks(text, self._config.max_input_chars)
+        chunk_limit = self._config.effective_max_input_chars
+        chunks = split_transcript_chunks(
+            cleaned_text,
+            chunk_limit,
+            overlap_chars=self._config.chunk_overlap_chars,
+        )
         if not chunks:
             return SummaryResult(
                 summary="",
@@ -112,7 +163,7 @@ class SummaryClient:
                 partial=False,
             )
             if error:
-                return self._on_error(text, error, regenerate, chunk_count=1)
+                return self._on_error(cleaned_text, error, regenerate, chunk_count=1)
             return SummaryResult(
                 summary=content,
                 provider=self._config.provider,
@@ -122,10 +173,12 @@ class SummaryClient:
             )
 
         _logger.info(
-            "summary map-reduce: %s chars -> %s chunks (max_input_chars=%s chunk_max_tokens=%s max_tokens=%s)",
+            "summary map-reduce: %s chars (cleaned=%s) -> %s chunks (limit=%s overlap=%s chunk_max_tokens=%s max_tokens=%s)",
             len(text),
+            len(cleaned_text),
             len(chunks),
-            self._config.max_input_chars,
+            chunk_limit,
+            self._config.chunk_overlap_chars,
             self._config.chunk_max_tokens,
             self._config.max_tokens,
         )
@@ -200,6 +253,17 @@ class SummaryClient:
             return configured
         return self._config.max_tokens
 
+    def _resolve_max_tokens(self, input_chars: int, *, partial: bool) -> int:
+        """按输入长度动态收敛生成预算：短文本更快且避免 2B 模型凑字编造。"""
+        cap = self._chunk_token_budget() if partial else self._config.max_tokens
+        if cap <= 0:
+            return 512
+        if partial:
+            estimated = int(input_chars * 0.45) + 120
+            return min(cap, max(min(cap, 160), estimated))
+        estimated = int(input_chars * 0.85) + 160
+        return min(cap, max(min(cap, 256), estimated))
+
     async def _summarize_chunk(
         self,
         chunk: str,
@@ -209,9 +273,7 @@ class SummaryClient:
         partial: bool,
     ) -> tuple[str, str]:
         prompt = self._config.build_prompt(chunk, style=style, partial=partial)
-        max_tokens = (
-            self._chunk_token_budget() if partial else self._config.max_tokens
-        )
+        max_tokens = self._resolve_max_tokens(len(chunk), partial=partial)
         return await self._post_chat(
             prompt, temperature=temperature, max_tokens=max_tokens
         )
@@ -230,6 +292,7 @@ class SummaryClient:
         if len(working) == 1:
             return working[0], ""
 
+        merge_limit = self._config.effective_max_input_chars
         safety = 0
         while len(working) > 1 and safety < 8:
             safety += 1
@@ -239,7 +302,7 @@ class SummaryClient:
                 f"【分段摘要 {idx}】\n{part}"
                 for idx, part in enumerate(working, start=1)
             )
-            if len(numbered) <= self._config.max_input_chars:
+            if len(numbered) <= merge_limit:
                 return await self._post_chat(
                     packed,
                     temperature=temperature,
@@ -291,46 +354,73 @@ class SummaryClient:
         temperature: float,
         with_system_prompt: bool = True,
         max_tokens: int | None = None,
+        repeat_penalty_override: float | None = None,
+        allow_repetition_retry: bool = True,
     ) -> tuple[str, str]:
-        """单次 chat 请求，返回 (content, error)。"""
+        """单次 chat 请求，返回 (content, error)；含 Ollama 兼容与复读退化自动重试。"""
         messages: list[dict[str, Any]] = []
         if with_system_prompt and self._config.system_prompt:
             messages.append(
                 {"role": "system", "content": self._config.system_prompt}
             )
         messages.append({"role": "user", "content": user_content})
-        payload: dict[str, Any] = {
-            "model": self._config.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": (
-                self._config.max_tokens if max_tokens is None else max_tokens
-            ),
-            # gemma 等易退化模型：惩罚重复，正常模型不配置则不发送
-            **(
-                {"repeat_penalty": self._config.repeat_penalty}
-                if self._config.repeat_penalty is not None
-                else {}
-            ),
-            **(
-                {"presence_penalty": self._config.presence_penalty}
-                if self._config.presence_penalty is not None
-                else {}
-            ),
-            # Qwen3 / llama.cpp: without this, thinking may consume all tokens
-            # and leave message.content empty.
-            "chat_template_kwargs": {
-                "enable_thinking": bool(self._config.enable_thinking),
-            },
-        }
+
+        resolved_max_tokens = (
+            self._config.max_tokens if max_tokens is None else max_tokens
+        )
+        repeat_penalty = (
+            repeat_penalty_override
+            if repeat_penalty_override is not None
+            else self._config.repeat_penalty
+        )
 
         headers: dict[str, str] = {}
         if self._config.api_key:
             headers["Authorization"] = f"Bearer {self._config.api_key}"
 
+        if self._config.provider == "ollama":
+            endpoint = "/api/chat"
+            options: dict[str, Any] = {
+                "temperature": temperature,
+                "num_predict": resolved_max_tokens,
+            }
+            if repeat_penalty is not None:
+                options["repeat_penalty"] = repeat_penalty
+            payload: dict[str, Any] = {
+                "model": self._config.model,
+                "messages": messages,
+                "stream": False,
+                "think": bool(self._config.enable_thinking),
+                "options": options,
+            }
+        else:
+            endpoint = "/v1/chat/completions"
+            payload = {
+                "model": self._config.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": resolved_max_tokens,
+                # 轻微重复惩罚抑制小模型复读循环；未配置则不发送
+                **(
+                    {"repeat_penalty": repeat_penalty}
+                    if repeat_penalty is not None
+                    else {}
+                ),
+                **(
+                    {"presence_penalty": self._config.presence_penalty}
+                    if self._config.presence_penalty is not None
+                    else {}
+                ),
+                # Qwen3 / llama.cpp: without this, thinking may consume all tokens
+                # and leave message.content empty.
+                "chat_template_kwargs": {
+                    "enable_thinking": bool(self._config.enable_thinking),
+                },
+            }
+
         try:
             response = await self._client.post(
-                "/v1/chat/completions",
+                endpoint,
                 json=payload,
                 headers=headers,
             )
@@ -353,6 +443,26 @@ class SummaryClient:
             return "", "LLM returned empty summary" + (
                 f" (finish_reason={finish_reason})" if finish_reason else ""
             )
+
+        if _has_summary_repetition(content):
+            if allow_repetition_retry:
+                stronger_penalty = max(float(repeat_penalty or 1.0), 1.15)
+                _logger.warning(
+                    "summary output detected repetition degeneration; retrying with repeat_penalty=%.2f",
+                    stronger_penalty,
+                )
+                retry_content, retry_err = await self._post_chat(
+                    user_content,
+                    temperature=min(max(temperature, 0.2), 0.35),
+                    with_system_prompt=with_system_prompt,
+                    max_tokens=resolved_max_tokens,
+                    repeat_penalty_override=stronger_penalty,
+                    allow_repetition_retry=False,
+                )
+                if not retry_err and retry_content:
+                    content = retry_content
+            if _has_summary_repetition(content):
+                content = _dedupe_summary_lines(content)
         return content, ""
 
     def _on_error(
@@ -403,6 +513,12 @@ class SummaryClient:
 
     @classmethod
     def _extract_content(cls, payload: dict[str, Any]) -> str:
+        # Ollama /api/chat 顶层 message 字段
+        top_msg = payload.get("message")
+        if isinstance(top_msg, dict):
+            content = cls._normalize_content(top_msg.get("content"))
+            if content:
+                return content
         choices = payload.get("choices")
         if isinstance(choices, list) and choices:
             first = choices[0] if isinstance(choices[0], dict) else {}
@@ -440,8 +556,11 @@ class SummaryClient:
             content = "".join(parts)
         if not isinstance(content, str):
             content = str(content)
-        content = _THINK_RE.sub("", content).strip()
-        return content
+        content = _THINK_CLOSED_RE.sub("", content)
+        content = _THINK_UNCLOSED_RE.sub("", content)
+        content = content.replace("</think>", "")
+        content = _NO_THINK_LEAK_RE.sub("", content)
+        return content.strip()
 
     @staticmethod
     def _join_partials(partials: list[str]) -> str:

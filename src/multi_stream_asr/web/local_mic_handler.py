@@ -59,6 +59,8 @@ class LocalMicHandler:
         self._sample_rate = sample_rate
         self._chunk = chunk
         self._sensitive_filter = sensitive_filter or SensitiveWordFilter([])
+        self._wakeup_enabled = bool(wakeup_enabled)
+        self._wakeup_settings = wakeup_settings
         self._gate = WakeupGate(enabled=wakeup_enabled, settings=wakeup_settings)
         self._session: Session | None = None
         self._mic: LocalMicSource | None = None
@@ -231,7 +233,17 @@ class LocalMicHandler:
             await self._send(msg.error_message("no session"))
             return
 
-        await self._session_manager.start_session(self._session)
+        wakeup_window = (
+            self._wakeup_settings.window_seconds
+            if self._wakeup_settings is not None
+            else None
+        )
+        await self._session_manager.start_session(
+            self._session,
+            kws_enabled=self._wakeup_enabled,
+            wakeup_gate_in_lane=self._wakeup_enabled,
+            wakeup_window_seconds=wakeup_window,
+        )
         self._gate.reset()
 
         self._mic = LocalMicSource(
@@ -270,6 +282,10 @@ class LocalMicHandler:
     async def _finish_pipeline(self, *, notify: bool = True) -> None:
         if self._session is None or not self._started or self._finished_event.is_set():
             return
+        session = self._session
+        lane_id = session.lane_id
+        if notify:
+            await self._send(msg.status_message("finalizing", lane_id=lane_id))
         if self._mic is not None:
             await self._mic.stop()
             self._mic = None
@@ -279,29 +295,26 @@ class LocalMicHandler:
                 await self._forward_task
         self._forward_task = None
 
-        self._session_manager.push_audio(self._session, None)
-        try:
-            await asyncio.wait_for(
-                self._session.finished_event.wait(),
-                timeout=self._session_manager._lifecycle_timeout_seconds,
-            )
-        except asyncio.TimeoutError:
-            if notify:
-                await self._send(msg.error_message("finish timed out"))
+        finished = await self._session_manager.await_finish(session)
+        if not finished and notify:
+            await self._send(msg.error_message("finish timed out"))
 
         self._finished_event.set()
+        # 先保存转写文本，立刻释放 lane 归还池中，再异步生成纪要
         transcript_path = await self._save_transcript()
-        if transcript_path is not None:
-            await self._send(msg.saved_message(self._session.lane_id, str(transcript_path)))
-            summary = await self._maybe_generate_summary()
-            if summary is not None:
-                await self._send(msg.summary_message(summary, lane_id=self._session.lane_id))
-
-        await self._session_manager.stop_session(self._session)
-        lane_id = self._session.lane_id
+        with contextlib.suppress(Exception):
+            await self._session_manager.stop_session(
+                session, reason="finish", wait_timeout=5.0
+            )
         self._session = None
         self._started = False
         self._paused = False
+        if transcript_path is not None:
+            await self._send(msg.saved_message(lane_id, str(transcript_path)))
+            summary = await self._maybe_generate_summary()
+            if summary is not None:
+                await self._send(msg.summary_message(summary, lane_id=lane_id))
+
         if notify:
             await self._send(
                 msg.status_message(
@@ -449,7 +462,7 @@ class LocalMicHandler:
             }
         client = SummaryClient(config=self._summary_config)
         try:
-            result = await client.generate(text)
+            result = await client.generate(text, realtime=not force)
             return result.to_payload()
         except Exception as exc:
             _logger.exception("summary generation failed")

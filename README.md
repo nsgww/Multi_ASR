@@ -12,11 +12,10 @@
   - 浏览器本机麦克风（`/ws/stream`）
   - UDP 组播输入（`/ws/multicast`，默认 `224.2.1.168:6020`）
   - 开发板本机麦克风（`/ws/local_mic`，自动扫描有效输入设备）
-- **识别引擎（在线，二选一，EdgeModelHub 切换）**：
-  - **Zipformer**（sherpa-onnx 流式，自带端点检测断句；生产默认 zipformer-pro-q 进迭定制量化加速版）
-  - **Paraformer**（funasr_onnx 流式 + Silero VAD 断句）
-  - 注意：Paraformer 必须每路独立模型实例，不可多路共用（前端缓存会串扰，表现为高频重复词）
-- **离线校正**：Qwen3-ASR 0.6B/1.7B（dynq 量化 encoder + GGUF text，进迭定制 runtime），对在线结果做二次校正
+- **实时转写链路（EdgeModelHub role 切换）**：
+  - **Paraformer**（sherpa-onnx streaming，每路独立实例）+ **Silero VAD** 断句
+  - **MacBERT4CSC**（ONNX 文本纠错，共享服务）；由 `text-correction` role 启用
+  - 详见 `docs/macbert4csc-链路说明.md`
 - **文件转写**：SenseVoice（量化 ONNX）
 - **VAD**：Silero VAD v5（Paraformer 链路断句 + 唤醒门控）
 - **模型管理**：全部模型由 EdgeModelHub（:8100）托管，页面可下载/切换/删除版本，切换后自动重启生效

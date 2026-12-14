@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from multi_stream_asr.asr.csc.client import CscServerManager
 from multi_stream_asr.asr.offline.shared_server import SharedQwenServerManager
 from multi_stream_asr.config import AppConfig, LaneConfig, ZIPFORMER_WARMUP_AUDIO_PATH
 from multi_stream_asr.models import EventStatus
@@ -62,6 +63,7 @@ class ProcessPoolSessionManager:
         self._fake = fake
         self._state = PipelineState.UNLOADED
         self._shared_manager: SharedQwenServerManager | None = None
+        self._csc_manager: CscServerManager | None = None
         self._controllers: dict[int, LaneProcessController] = {}
         self._reader_tasks: dict[int, asyncio.Task[None]] = {}
         self._sessions: dict[int, Session] = {}
@@ -122,6 +124,15 @@ class ProcessPoolSessionManager:
             if controller.is_alive():
                 controller.send({"type": "reload_speaker"})
 
+    def set_wakeup_window(self, window_seconds: float) -> None:
+        command = {
+            "type": "set_wakeup_window",
+            "window_seconds": max(0.0, float(window_seconds)),
+        }
+        for controller in self._controllers.values():
+            if controller.is_alive():
+                controller.send(command)
+
     async def load_models(self) -> None:
         async with self._lifecycle_lock:
             if self._state is not PipelineState.UNLOADED:
@@ -133,6 +144,17 @@ class ProcessPoolSessionManager:
                 if not self._fake:
                     self._shared_manager = SharedQwenServerManager(self._config)
                     await asyncio.to_thread(self._shared_manager.start)
+                if not self._fake and self._config.csc.enabled and self._config.csc.auto_start:
+                    try:
+                        self._csc_manager = CscServerManager(self._config.csc)
+                        await asyncio.to_thread(self._csc_manager.start)
+                    except Exception as exc:
+                        if self._config.csc.strict_start:
+                            raise
+                        _logger.warning(
+                            "CSC service failed to start (%s); correction disabled", exc
+                        )
+                        self._csc_manager = None
                 lane_count = self._config.max_concurrent_sessions
                 self._controllers = {
                     lane_id: LaneProcessController(
@@ -172,6 +194,10 @@ class ProcessPoolSessionManager:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(self._shared_manager.stop)
                     self._shared_manager = None
+                if self._csc_manager is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(self._csc_manager.stop)
+                    self._csc_manager = None
                 raise
 
     async def _wait_for_load(self, predicate: Callable[[], bool], *, phase: str) -> None:
@@ -201,6 +227,9 @@ class ProcessPoolSessionManager:
             if self._shared_manager is not None:
                 await asyncio.to_thread(self._shared_manager.stop)
                 self._shared_manager = None
+            if self._csc_manager is not None:
+                await asyncio.to_thread(self._csc_manager.stop)
+                self._csc_manager = None
             self._state = PipelineState.UNLOADED
 
     async def _shutdown_all_lanes(self) -> None:
@@ -257,7 +286,15 @@ class ProcessPoolSessionManager:
             self._sessions[lane_id] = session
             return session
 
-    async def start_session(self, session: Session, *, loop_audio: bool = False) -> None:
+    async def start_session(
+        self,
+        session: Session,
+        *,
+        loop_audio: bool = False,
+        kws_enabled: bool = True,
+        wakeup_gate_in_lane: bool = False,
+        wakeup_window_seconds: float | None = None,
+    ) -> None:
         run_dir = (
             self._config.output_dir
             / f"session-{int(time.time() * 1000)}-{session.lane_id}"
@@ -265,14 +302,17 @@ class ProcessPoolSessionManager:
         run_dir.mkdir(parents=True, exist_ok=True)
         session.started_event.clear()
         session.finished_event.clear()
-        session.controller.send(
-            {
-                "type": "start",
-                "run_dir": str(run_dir),
-                "input_sample_rate": session.input_sample_rate,
-                "loop_audio": loop_audio,
-            }
-        )
+        start_cmd: dict[str, Any] = {
+            "type": "start",
+            "run_dir": str(run_dir),
+            "input_sample_rate": session.input_sample_rate,
+            "loop_audio": loop_audio,
+            "kws_enabled": bool(kws_enabled),
+            "wakeup_gate_in_lane": bool(wakeup_gate_in_lane),
+        }
+        if wakeup_window_seconds is not None:
+            start_cmd["wakeup_window_seconds"] = max(0.0, float(wakeup_window_seconds))
+        session.controller.send(start_cmd)
         try:
             await asyncio.wait_for(
                 session.started_event.wait(),

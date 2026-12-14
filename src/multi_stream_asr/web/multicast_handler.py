@@ -423,7 +423,7 @@ class MulticastHandler:
             }
         client = SummaryClient(config=self._summary_config)
         try:
-            result = await client.generate(text)
+            result = await client.generate(text, realtime=True)
             return result.to_payload()
         except Exception as exc:
             _logger.exception("multicast summary generation failed")

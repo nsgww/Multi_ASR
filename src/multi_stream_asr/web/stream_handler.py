@@ -50,6 +50,8 @@ class StreamHandler:
         self._output_dir = Path(output_dir)
         self._sample_rate = sample_rate
         self._sensitive_filter = sensitive_filter or SensitiveWordFilter([])
+        self._wakeup_enabled = bool(wakeup_enabled)
+        self._wakeup_settings = wakeup_settings
         self._gate = WakeupGate(enabled=wakeup_enabled, settings=wakeup_settings)
         self._session: Session | None = None
         self._config_received = False
@@ -247,7 +249,17 @@ class StreamHandler:
         self._started = True
         self._finished_event.clear()
         self._gate.reset()
-        await self._session_manager.start_session(self._session)
+        wakeup_window = (
+            self._wakeup_settings.window_seconds
+            if self._wakeup_settings is not None
+            else None
+        )
+        await self._session_manager.start_session(
+            self._session,
+            kws_enabled=self._wakeup_enabled,
+            wakeup_gate_in_lane=self._wakeup_enabled,
+            wakeup_window_seconds=wakeup_window,
+        )
         await self._send(msg.status_message("started", lane_id=self._session.lane_id))
 
     async def _finish_pipeline(self, *, notify: bool = True) -> None:
@@ -263,14 +275,8 @@ class StreamHandler:
         if not finished and notify:
             await self._send(msg.error_message("transcription finish timed out"))
         self._finished_event.set()
-        # Save transcript and optionally generate summary before releasing lane.
+        # 先保存转写文本，随后立刻释放 lane 给其他连接复用，再生成纪要（避免纪要耗时占用 lane）
         transcript_path = await self._save_transcript()
-        if transcript_path is not None:
-            await self._send(msg.saved_message(lane_id, str(transcript_path)))
-            summary = await self._maybe_generate_summary()
-            if summary is not None:
-                await self._send(msg.summary_message(summary, lane_id=lane_id))
-        # 宽限已等过；释放时再短等几秒，避免二次卡满 lifecycle 超时
         with contextlib.suppress(Exception):
             await self._session_manager.stop_session(
                 session, reason="finish", wait_timeout=5.0
@@ -278,6 +284,11 @@ class StreamHandler:
         self._session = None
         self._started = False
         self._paused = False
+        if transcript_path is not None:
+            await self._send(msg.saved_message(lane_id, str(transcript_path)))
+            summary = await self._maybe_generate_summary()
+            if summary is not None:
+                await self._send(msg.summary_message(summary, lane_id=lane_id))
         if notify:
             await self._send(
                 msg.status_message(
@@ -404,7 +415,7 @@ class StreamHandler:
             }
         client = SummaryClient(config=self._summary_config)
         try:
-            result = await client.generate(text)
+            result = await client.generate(text, realtime=True)
             return result.to_payload()
         except Exception as exc:
             _logger.exception("realtime summary generation failed")

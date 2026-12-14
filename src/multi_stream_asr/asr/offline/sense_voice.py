@@ -121,6 +121,10 @@ class SenseVoiceRecognizer:
             raise FileNotFoundError(f"required SenseVoice file not found: {path}")
         return path
 
+    def warmup(self) -> None:
+        """提前加载模型（同步调用，建议由调用方放到工作线程）。"""
+        self._ensure_loaded()
+
     def recognize(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
         """Recognize a mono int16 or float32 PCM buffer."""
         pcm = np.asarray(pcm)

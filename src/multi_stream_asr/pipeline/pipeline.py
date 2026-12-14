@@ -18,13 +18,21 @@ from typing import Any
 
 from multi_stream_asr.asr.kws.sherpa_kws import KWSResult, SherpaKeywordSpotterSession
 from multi_stream_asr.asr.offline.base import OfflineRecognizer
-from multi_stream_asr.asr.offline.qwen3asr import QwenRequestError
+from multi_stream_asr.asr.offline.qwen3asr import (
+    Qwen3AsrClient,
+    QwenRequestError,
+    normalize_qwen_text,
+)
+from multi_stream_asr.asr.csc.client import CscClient
+from multi_stream_asr.asr.offline.rescore import OfflineRescoreRecognizer
 from multi_stream_asr.asr.online.base import OnlineRecognizer
 from multi_stream_asr.audio.base import AudioSource
 from multi_stream_asr.buffer.audio_queue import OnlineFrameQueue
 from multi_stream_asr.buffer.segment_cache import SegmentCache
 from multi_stream_asr.models import AudioFrame
-from multi_stream_asr.config import EndpointConfig, DEFAULT_VAD_MODEL_DIR
+from multi_stream_asr.config import (
+    EndpointConfig, VadConfig, DEFAULT_VAD_MODEL_DIR,
+)
 from multi_stream_asr.log.lane_artifacts import DetailJsonlWriter
 from multi_stream_asr.log.metrics import (
     SHARED_TIMING_FIELDS,
@@ -50,10 +58,13 @@ def _is_noise_text(text: str) -> bool:
     return clean in _NOISE_WORDS or bool(_NOISE_TEXT_RE.match(clean))
 
 
-# LLM 式 ASR 的重复退化：同一 2~12 字片段连续重复 6 次及以上
-# （如"用那个，"×79、"不断推进，"×20）。正常口语重复（"可以吗"×3）
-# 不会命中。
-_DEGENERATE_REPEAT_RE = re.compile(r"(.{2,12}?)\1{5,}")
+# LLM 式 ASR 的重复退化：单字符连续重复 10 次及以上（如 GGGGGGGGGG、；；；；...），
+# 或同一 2~12 字片段连续重复 6 次及以上（如"用那个，"×79、"不断推进，"×20）。
+# 正常口语重复（"可以吗"×3）不会命中。
+_DEGENERATE_REPEAT_RE = re.compile(r"(.)\1{9,}|(.{2,12}?)\2{5,}")
+_ALLOWED_PUNCT = frozenset("“”‘’—…·•《》〈〉「」『』【】（）？！，。、：；")
+_QWEN_SILENCE_RMS_THRESHOLD = 1e-4
+_QWEN_SHORT_NOISE_SECONDS = 0.35
 
 
 def _has_repetition_degeneration(text: str) -> bool:
@@ -61,6 +72,67 @@ def _has_repetition_degeneration(text: str) -> bool:
     if not text:
         return False
     return _DEGENERATE_REPEAT_RE.search(text) is not None
+
+
+def _is_expected_transcript_char(ch: str) -> bool:
+    code = ord(ch)
+    if 0x20 <= code <= 0x7E or ch in "\t\r\n":
+        return True
+    if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+        return True
+    if 0x3000 <= code <= 0x303F or 0xFF00 <= code <= 0xFFEF:
+        return True
+    return ch in _ALLOWED_PUNCT
+
+
+def _detect_correction_anomaly(
+    corrected: str,
+    *,
+    prompt: str,
+    audio_seconds: float,
+) -> str | None:
+    """检测 Qwen 校正输出是否退化、乱码或长度异常发散；正常返回 None。"""
+    if not corrected:
+        return None
+    if _has_repetition_degeneration(corrected):
+        return "repetition"
+    bad_chars = sum(1 for ch in corrected if not _is_expected_transcript_char(ch))
+    if bad_chars >= 8 or (
+        bad_chars >= 3 and (bad_chars / max(len(corrected), 1)) > 0.10
+    ):
+        return "garbled_chars"
+    if audio_seconds >= 0.5:
+        max_expected = max(
+            int(math.ceil(audio_seconds * 14.0)) + 20,
+            len(prompt) * 3 + 20,
+        )
+        if len(corrected) > max_expected:
+            return "length_explosion"
+    # 反向守卫：严重吞字/截断（Zipformer 首遍已识别出完整长句，Qwen 却几乎吐空）
+    if audio_seconds >= 1.5:
+        prompt_clean = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9]", "", prompt)
+        corrected_clean = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9]", "", corrected)
+        if len(prompt_clean) >= 8 and len(corrected_clean) < max(
+            2, int(len(prompt_clean) * 0.25)
+        ):
+            return "severe_truncation"
+    return None
+
+
+def _should_skip_qwen(pcm: np.ndarray, prompt: str) -> str | None:
+    """纯静音或极短底噪段直接跳过 Qwen，避免浪费算力与短音频幻觉。"""
+    audio = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    if audio.size == 0:
+        return "empty"
+    rms = float(np.sqrt(np.mean(audio * audio)))
+    if not math.isfinite(rms) or rms < _QWEN_SILENCE_RMS_THRESHOLD:
+        return "silence"
+    audio_seconds = float(audio.size) / 16000.0
+    if audio_seconds < _QWEN_SHORT_NOISE_SECONDS:
+        clean = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9]", "", prompt)
+        if len(clean) < 2:
+            return "short_noise"
+    return None
 
 
 from multi_stream_asr.models import (
@@ -99,6 +171,9 @@ class LanePipeline:
         ) = None,
         on_qwen_success: Callable[[int], None] | None = None,
         on_qwen_error: Callable[[QwenSentenceFailure], None] | None = None,
+        text_corrector: CscClient | None = None,
+        rescore_recognizer: OfflineRescoreRecognizer | None = None,
+        vad_config: VadConfig | None = None,
         kws_session: SherpaKeywordSpotterSession | None = None,
         on_kws: Callable[[KWSResult], None] | None = None,
         speaker_tracker: Any | None = None,
@@ -108,6 +183,13 @@ class LanePipeline:
         offline_tail_timeout_seconds: float = float(
             os.getenv("OFFLINE_TAIL_TIMEOUT_SECONDS", "25")
         ),
+        # P1：唤醒门控下沉到 Lane（待唤醒跳过 Zipformer/Qwen；未开唤醒跳过 KWS）
+        kws_enabled: bool = True,
+        wakeup_gate_in_lane: bool = False,
+        wakeup_window_seconds: float = 30.0,
+        # P1：Qwen 离线队列背压 + 单路有界并发（默认 2 in-flight，按句序发布）
+        offline_max_inflight: int = int(os.getenv("OFFLINE_MAX_INFLIGHT", "2")),
+        offline_max_backlog: int = int(os.getenv("OFFLINE_MAX_BACKLOG", "6")),
     ) -> None:
         self.stream_id = stream_id
         self.online_recognizer = online_recognizer
@@ -120,6 +202,9 @@ class LanePipeline:
         self._last_speaker: SpeakerInfo | None = None
         self.endpoint = endpoint or EndpointConfig()
         self._offline_tail_timeout_seconds = max(0.0, float(offline_tail_timeout_seconds))
+        self._offline_max_inflight = max(1, int(offline_max_inflight))
+        self._offline_max_backlog = max(1, int(offline_max_backlog))
+        self._qwen_semaphore = asyncio.Semaphore(self._offline_max_inflight)
         self.latency_tracker = latency_tracker or LatencyTracker()
         self.rtf_tracker = rtf_tracker or RtfTracker()
         self.shared_timings_tracker = shared_timings_tracker or SharedTimingsTracker()
@@ -131,8 +216,23 @@ class LanePipeline:
         self._consumer_runner = consumer_runner
         self.on_qwen_success = on_qwen_success
         self.on_qwen_error = on_qwen_error
+        self.text_corrector = text_corrector
+        self.rescore_recognizer = rescore_recognizer
+        self.vad_config = vad_config or VadConfig()
         self.kws_session = kws_session
         self.on_kws = on_kws
+        self._kws_enabled = bool(kws_enabled)
+        # 若请求 lane 内唤醒门控但未加载 KWS，则自动降级为不门控，避免永久卡在 WAITING
+        self._wakeup_gate_in_lane = (
+            bool(wakeup_gate_in_lane)
+            and self._kws_enabled
+            and (kws_session is not None)
+        )
+        self._wakeup_window_seconds = max(0.0, float(wakeup_window_seconds))
+        self._wakeup_lock = threading.Lock()
+        self._asr_active = not self._wakeup_gate_in_lane
+        self._asr_deadline: float | None = None
+        self._asr_expiring = False
         self._metrics_lock = threading.Lock()
         self._metrics = LaneMetrics(stream_id=stream_id)
 
@@ -171,17 +271,13 @@ class LanePipeline:
         self._pv_quiet = 0                           # 连续低于阈值的采样数
         self._pv_pre: list[np.ndarray] = []          # 开口前预缓冲
         self._pv_seg: list[np.ndarray] = []          # 当前句音频
-        self._pv_threshold = float(os.getenv("VAD_THRESHOLD", "0.2"))
-        self._pv_loud_trigger = int(os.getenv("VAD_LOUD_TRIGGER", "3"))
-        self._pv_min_silence_samples = int(
-            float(os.getenv("VAD_MIN_SILENCE", "0.5")) * 16000)
-        self._pv_min_speech_samples = int(
-            float(os.getenv("VAD_MIN_SPEECH", "0.3")) * 16000)
-        self._pv_pre_samples = int(
-            float(os.getenv("VAD_PRE_BUFFER", "0.3")) * 16000)
+        self._pv_threshold = self.vad_config.threshold
+        self._pv_loud_trigger = self.vad_config.loud_trigger
+        self._pv_min_silence_samples = int(self.vad_config.min_silence * 16000)
+        self._pv_min_speech_samples = int(self.vad_config.min_speech * 16000)
+        self._pv_pre_samples = int(self.vad_config.pre_buffer * 16000)
         self._vad_since_cut = 0                      # 距上次断句的采样数（强制上限用）
-        self._vad_max_utt_samples = int(
-            float(os.getenv("VAD_MAX_UTT", "25")) * 16000)
+        self._vad_max_utt_samples = int(self.vad_config.max_utt * 16000)
 
     @property
     def metrics(self) -> LaneMetrics:
@@ -332,6 +428,17 @@ class LanePipeline:
         if self._frame_queue is not None:
             self._frame_queue.wake_all()
 
+    def set_wakeup_window(self, window_seconds: float) -> None:
+        """运行时调整 lane 内唤醒后限时转写窗口（秒；0 = 不限时）。"""
+        val = max(0.0, float(window_seconds))
+        with self._wakeup_lock:
+            self._wakeup_window_seconds = val
+            if self._wakeup_gate_in_lane and self._asr_active:
+                self._asr_expiring = False
+                self._asr_deadline = (
+                    (self._monotonic() + val) if val > 0 else None
+                )
+
     def cancel_offline_tasks(self) -> None:
         self._offline_scheduling_closed = True
         for task in tuple(self._offline_tasks):
@@ -441,19 +548,25 @@ class LanePipeline:
         source_error: list[BaseException],
         stop_requested: threading.Event,
     ) -> None:
-        start_run = getattr(self.online_recognizer, "start_run", None)
-        if start_run is not None:
-            self._run_async_in_thread(start_run())
+        self._start_run_online()
 
-        # 组播源硬停（如对端关麦后完全停止推流）时，VAD 等不到尾音静音，
-        # 未收尾的句子会永远卡在"识别中"。断流超过该时长就注入合成静音，
-        # 让 endpoint 规则自然收尾；恢复推流后回到真实帧。
+        # 组播源硬停（如对端关麦后完全停止推流）时，端点/VAD 等不到尾音静音，
+        # 未收尾的句子会永远卡在"识别中"。断流超过该时长且当前有未收尾内容时，
+        # 注入足量合成静音（覆盖 rule2 / min_silence）促使其自然收尾；
+        # 空闲静音阶段不注入，避免无效推理。
         starve_after_seconds = 1.2
         silence_chunk_ms = 100
         silence_samples = 16000 * silence_chunk_ms // 1000
-        starve_silence_chunks = 10  # 每次注入 1.0s 静音（> rule2 尾音 0.7s）
+        target_silence_s = (
+            self.vad_config.min_silence
+            if self._endpoint_mode == "vad"
+            else self.endpoint.rule2_min_trailing_silence
+        )
+        starve_silence_chunks = max(
+            10, int(math.ceil(target_silence_s * 1000.0 / silence_chunk_ms)) + 2
+        )
         last_frame_at = self._monotonic()
-        last_stream_id = 0
+        last_stream_id = self.stream_id
         last_frame_index = 0
         last_timestamp_ms = 0
 
@@ -465,26 +578,34 @@ class LanePipeline:
                         raise source_error[0]
                     break
                 if self._monotonic() - last_frame_at > starve_after_seconds:
-                    for _ in range(starve_silence_chunks):
-                        if stop_requested.is_set():
-                            break
-                        last_frame_index += 1
-                        last_timestamp_ms += silence_chunk_ms
-                        silence = AudioFrame(
-                            stream_id=last_stream_id,
-                            frame_index=last_frame_index,
-                            pcm=np.zeros(silence_samples, dtype=np.float32),
-                            timestamp_ms=last_timestamp_ms,
-                        )
-                        self.segment_cache.put(silence)
-                        if self._endpoint_mode == "vad":
-                            self._paraformer_frame(silence)
-                            continue
-                        recognition = self._run_async_in_thread(
-                            self.online_recognizer.accept(silence)
-                        )
-                        if recognition is not None:
-                            self._handle_online_result(recognition)
+                    has_pending = (
+                        self._pv_in_speech
+                        if self._endpoint_mode == "vad"
+                        else bool(self._current_online_text)
+                    )
+                    if has_pending:
+                        for _ in range(starve_silence_chunks):
+                            if stop_requested.is_set():
+                                break
+                            last_frame_index += 1
+                            last_timestamp_ms += silence_chunk_ms
+                            silence = AudioFrame(
+                                stream_id=last_stream_id,
+                                frame_index=last_frame_index,
+                                pcm=np.zeros(silence_samples, dtype=np.float32),
+                                timestamp_ms=last_timestamp_ms,
+                            )
+                            if self._endpoint_mode == "vad":
+                                self._paraformer_frame(silence)
+                                if not self._pv_in_speech:
+                                    break
+                                continue
+                            self.segment_cache.put(silence)
+                            recognition = self._accept_online(silence)
+                            if recognition is not None:
+                                self._handle_online_result(recognition)
+                                if recognition.is_endpoint:
+                                    break
                     last_frame_at = self._monotonic()
                 continue
             if stop_requested.is_set():
@@ -503,16 +624,21 @@ class LanePipeline:
                     except Exception:
                         import traceback
                         _logger.error("finish 收尾异常: %s", traceback.format_exc())
-                self._run_async_in_thread(self.online_recognizer.reset())
+                self._reset_online()
                 asyncio.run_coroutine_threadsafe(
                     self._finish_after_offline(timestamp_ms=frame.timestamp_ms),
                     loop,
                 ).result()
                 break
 
-            self.segment_cache.put(frame)
             self._increment_metrics(processed_frames=1)
-            self._run_kws(frame.pcm)
+            kws_hit = self._run_kws(frame.pcm)
+            if self._wakeup_gate_in_lane:
+                if not self._update_wakeup_gate(kws_hit=kws_hit):
+                    continue
+
+            if self._endpoint_mode != "vad":
+                self.segment_cache.put(frame)
             if self._endpoint_mode == "vad":
                 # paraformer（vad_driven）：demo 式一体处理——silero 逐帧
                 # 判定，语音段内的帧才喂识别器，句尾冲刷收尾。
@@ -520,7 +646,7 @@ class LanePipeline:
                 continue
 
             started_at = self._monotonic()
-            recognition = self._run_async_in_thread(self.online_recognizer.accept(frame))
+            recognition = self._accept_online(frame)
             latency_ms = (self._monotonic() - started_at) * 1000.0
             self.latency_tracker.add(latency_ms)
             if self.frame_latency_writer is not None:
@@ -528,21 +654,94 @@ class LanePipeline:
             if recognition is not None:
                 self._handle_online_result(recognition)
 
-    def _run_kws(self, pcm: np.ndarray) -> None:
-        if self.kws_session is None:
+    def _start_run_online(self) -> None:
+        sync_fn = getattr(self.online_recognizer, "start_run_sync", None)
+        if callable(sync_fn):
+            sync_fn()
             return
+        start_run = getattr(self.online_recognizer, "start_run", None)
+        if callable(start_run):
+            self._run_async_in_thread(start_run())
+
+    def _accept_online(self, frame: AudioFrame) -> OnlineRecognition | None:
+        sync_fn = getattr(self.online_recognizer, "accept_sync", None)
+        if callable(sync_fn):
+            return sync_fn(frame)
+        return self._run_async_in_thread(self.online_recognizer.accept(frame))
+
+    def _reset_online(self) -> None:
+        sync_fn = getattr(self.online_recognizer, "reset_sync", None)
+        if callable(sync_fn):
+            sync_fn()
+            return
+        self._run_async_in_thread(self.online_recognizer.reset())
+
+    def _flush_online(self) -> str | None:
+        sync_fn = getattr(self.online_recognizer, "flush_sync", None)
+        if callable(sync_fn):
+            return sync_fn()
+        flush = getattr(self.online_recognizer, "flush", None)
+        if callable(flush):
+            return self._run_async_in_thread(flush())
+        return None
+
+    def _run_kws(self, pcm: np.ndarray) -> bool:
+        if not self._kws_enabled or self.kws_session is None:
+            return False
         try:
             hits = self.kws_session.detect(pcm)
         except Exception:
             # KWS must not break the ASR lane.
-            return
-        if not hits or self.on_kws is None:
-            return
-        for hit in hits:
-            try:
-                self.on_kws(hit)
-            except Exception:
-                pass
+            return False
+        if not hits:
+            return False
+        if self.on_kws is not None:
+            for hit in hits:
+                try:
+                    self.on_kws(hit)
+                except Exception:
+                    pass
+        return True
+
+    def _update_wakeup_gate(self, *, kws_hit: bool) -> bool:
+        """Lane 内唤醒门控：返回 True 表示当前帧应送入 ASR，False 表示跳过。"""
+        now = self._monotonic()
+        need_reset = False
+        allow_asr = False
+        with self._wakeup_lock:
+            if kws_hit:
+                was_active = self._asr_active
+                self._asr_active = True
+                self._asr_expiring = False
+                self._asr_deadline = (
+                    (now + self._wakeup_window_seconds)
+                    if self._wakeup_window_seconds > 0
+                    else None
+                )
+                # 首次唤醒触发帧本身属于唤醒词尾音，不喂给 ASR
+                return was_active
+
+            if not self._asr_active:
+                return False
+
+            if self._asr_deadline is not None and now >= self._asr_deadline:
+                in_progress = bool(self._current_online_text) or self._pv_in_speech
+                if in_progress:
+                    self._asr_expiring = True
+                    allow_asr = True
+                else:
+                    self._asr_active = False
+                    self._asr_deadline = None
+                    self._asr_expiring = False
+                    need_reset = True
+                    allow_asr = False
+            else:
+                allow_asr = True
+
+        if need_reset:
+            self.segment_cache.reset()
+            self._reset_online()
+        return allow_asr
 
     @staticmethod
     def _run_async_in_thread(awaitable):
@@ -630,8 +829,22 @@ class LanePipeline:
         self._advance_sentence()
 
     def _take_endpoint_audio(self, recognition: OnlineRecognition) -> np.ndarray:
-        full = self.segment_cache.audio()
         token_time = recognition.last_token_stream_s
+        # 若有首 token 全局时间戳，先裁掉句前积攒的长静音（保留起音安全边距）
+        lead_margin = max(
+            0.0, float(os.getenv("ENDPOINT_LEAD_MARGIN_SECONDS", "0.35"))
+        )
+        first_token_time = recognition.first_token_stream_s
+        if (
+            first_token_time is not None
+            and math.isfinite(first_token_time)
+            and (token_time is None or not math.isfinite(token_time) or first_token_time <= token_time)
+        ):
+            lead_cut = first_token_time - lead_margin
+            if self.segment_cache.start_time_s < lead_cut < self.segment_cache.end_time_s:
+                self.segment_cache.discard_before(lead_cut)
+
+        full = self.segment_cache.audio()
         if token_time is None or not math.isfinite(token_time):
             self.segment_cache.reset()
             return full
@@ -663,7 +876,7 @@ class LanePipeline:
         if self._pv_silero is None:
             import onnxruntime as ort
 
-            model_dir = Path(os.getenv("VAD_MODEL_DIR", str(DEFAULT_VAD_MODEL_DIR)))
+            model_dir = self.vad_config.model_dir or Path(DEFAULT_VAD_MODEL_DIR)
             model_path = None
             for name in ("silero_vad.onnx", "model.onnx", "vad.onnx"):
                 p = model_dir / name
@@ -758,8 +971,7 @@ class LanePipeline:
         """喂一段音频给 paraformer 并发布 PARTIAL。"""
         sub = replace(frame, pcm=samples)
         started_at = self._monotonic()
-        recognition = self._run_async_in_thread(
-            self.online_recognizer.accept(sub))
+        recognition = self._accept_online(sub)
         latency_ms = (self._monotonic() - started_at) * 1000.0
         self.latency_tracker.add(latency_ms)
         if self.frame_latency_writer is not None:
@@ -784,17 +996,15 @@ class LanePipeline:
 
         if seg.size < self._pv_min_speech_samples:
             # 太短（咳嗽/噪声抖动）：整句丢弃，只重置识别器
-            self._run_async_in_thread(self.online_recognizer.reset())
+            self._reset_online()
             self._advance_sentence()
             return
 
         # 句尾冲刷：不足一个 stride 的尾巴用 is_final=True 解完，
         # 文本补全后再收尾（PENDING 和校正 prompt 都是完整句）
-        flush = getattr(self.online_recognizer, "flush", None)
-        if callable(flush):
-            flushed = self._run_async_in_thread(flush())
-            if flushed:
-                self._current_online_text = flushed
+        flushed = self._flush_online()
+        if flushed:
+            self._current_online_text = flushed
         self._finalize_vad_sentence(seg, timestamp_ms)
 
     def _finalize_vad_sentence(self, pcm: np.ndarray, timestamp_ms: int) -> None:
@@ -831,13 +1041,23 @@ class LanePipeline:
                     pcm=pcm,
                     timestamp_ms=timestamp_ms,
                 )
-        self._run_async_in_thread(self.online_recognizer.reset())
+        self._reset_online()
         self._advance_sentence()
 
     def _advance_sentence(self) -> None:
         self._sentence_id += 1
         self._revision = 0
         self._current_online_text = ""
+        if self._wakeup_gate_in_lane:
+            switched_off = False
+            with self._wakeup_lock:
+                if self._asr_expiring:
+                    self._asr_active = False
+                    self._asr_deadline = None
+                    self._asr_expiring = False
+                    switched_off = True
+            if switched_off:
+                self.segment_cache.reset()
 
     def _schedule_offline(
         self,
@@ -851,14 +1071,102 @@ class LanePipeline:
         if self._offline_scheduling_closed:
             return
         previous_task = self._offline_tail
+        backlog_count = len(self._offline_tasks)
+
+        use_qwen_fast_path = (
+            self.rescore_recognizer is None
+            and self.text_corrector is None
+            and isinstance(self.offline_recognizer, Qwen3AsrClient)
+        )
 
         async def run_offline() -> None:
+            if use_qwen_fast_path:
+                await self._run_qwen_offline(
+                    previous_task=previous_task,
+                    backlog_count=backlog_count,
+                    sentence_id=sentence_id,
+                    revision=revision,
+                    prompt=prompt,
+                    pcm=pcm,
+                    timestamp_ms=timestamp_ms,
+                )
+                return
+
             if previous_task is not None:
                 await previous_task
 
-            # 声纹与离线 ASR 共用同一段 pcm，并行跑：
-            # ASR 1.5~5s、声纹 0.1~0.3s，声纹开销被完全掩盖，FINAL 时刻不变。
             speaker_task = self._start_speaker_task(pcm)
+
+            if self.rescore_recognizer is not None:
+                rescore_result = await self.rescore_recognizer.recognize(
+                    pcm=pcm, prompt=prompt
+                )
+                corrected = rescore_result.text
+                if (
+                    not rescore_result.fallback
+                    and self.text_corrector is not None
+                ):
+                    csc_result = await self.text_corrector.correct(corrected)
+                    self._record_model_output(
+                        model="macbert4csc",
+                        sentence_id=sentence_id,
+                        status="fallback" if csc_result.fallback else "final",
+                        text=csc_result.text,
+                        elapsed_ms=csc_result.elapsed_ms,
+                        raw_response={"changed": csc_result.changed},
+                    )
+                    corrected = csc_result.text
+                speaker = await self._collect_speaker(speaker_task, sentence_id)
+                self._record_model_output(
+                    model="sensevoice",
+                    sentence_id=sentence_id,
+                    status="fallback" if rescore_result.fallback else "final",
+                    text=corrected,
+                    elapsed_ms=rescore_result.elapsed_ms,
+                )
+                self._publish_event(
+                    sentence_id=sentence_id,
+                    revision=revision,
+                    status=EventStatus.FINAL,
+                    text=corrected,
+                    timestamp_ms=timestamp_ms,
+                    speaker=speaker,
+                )
+                return
+
+            if self.text_corrector is not None:
+                csc_result = await self.text_corrector.correct(prompt)
+                speaker = await self._collect_speaker(speaker_task, sentence_id)
+                self._record_model_output(
+                    model="macbert4csc",
+                    sentence_id=sentence_id,
+                    status="fallback" if csc_result.fallback else "final",
+                    text=csc_result.text,
+                    elapsed_ms=csc_result.elapsed_ms,
+                    raw_response={"changed": csc_result.changed},
+                )
+                self._publish_event(
+                    sentence_id=sentence_id,
+                    revision=revision,
+                    status=EventStatus.FINAL,
+                    text=csc_result.text,
+                    timestamp_ms=timestamp_ms,
+                    speaker=speaker,
+                )
+                return
+
+            if self.offline_recognizer is None:
+                speaker = await self._collect_speaker(speaker_task, sentence_id)
+                self._publish_event(
+                    sentence_id=sentence_id,
+                    revision=revision,
+                    status=EventStatus.FINAL,
+                    text=prompt,
+                    timestamp_ms=timestamp_ms,
+                    speaker=speaker,
+                )
+                return
+
             result = None
             error: QwenRequestError | None = None
             try:
@@ -866,102 +1174,14 @@ class LanePipeline:
             except QwenRequestError as exc:
                 error = exc
 
-            # 无论 ASR 成功与否都要把声纹任务收干净，避免悬空 task
             speaker = await self._collect_speaker(speaker_task, sentence_id)
-
-            if error is not None:
-                if self.on_qwen_error is not None:
-                    self.on_qwen_error(
-                        QwenSentenceFailure(
-                            stream_id=self.stream_id,
-                            sentence_id=sentence_id,
-                            revision=revision,
-                            pending_text=prompt,
-                            timestamp_ms=timestamp_ms,
-                            request=error.failure.to_payload(),
-                        )
-                    )
-                # 校正失败不能无声无息：回退在线识别文本发 FINAL，
-                # 否则前端永远停在"校正中"
-                self._publish_event(
-                    sentence_id=sentence_id,
-                    revision=revision,
-                    status=EventStatus.FINAL,
-                    text=prompt,
-                    timestamp_ms=timestamp_ms,
-                    speaker=speaker,
-                )
-                return
-            if result is None:
-                self._publish_event(
-                    sentence_id=sentence_id,
-                    revision=revision,
-                    status=EventStatus.FINAL,
-                    text=prompt,
-                    timestamp_ms=timestamp_ms,
-                    speaker=speaker,
-                )
-                return
-
-            if self.on_qwen_success is not None:
-                self.on_qwen_success(sentence_id)
-            self.rtf_tracker.add(result.audio_seconds, result.elapsed_ms)
-            if self.rtf_writer is not None:
-                self.rtf_writer.record(
-                    {
-                        "sentence_id": sentence_id,
-                        "audio_seconds": result.audio_seconds,
-                        "elapsed_ms": result.elapsed_ms,
-                        "rtf": result.rtf,
-                    }
-                )
-            if result.timings is not None:
-                self.shared_timings_tracker.add(
-                    result.timings,
-                    audio_seconds=result.audio_seconds,
-                )
-                if self.shared_timing_writer is not None:
-                    filtered = _filter_shared_timings(result.timings)
-                    if filtered:
-                        self.shared_timing_writer.record(
-                            {
-                                "sentence_id": sentence_id,
-                                "audio_seconds": result.audio_seconds,
-                                **filtered,
-                            }
-                        )
-            self._record_model_output(
-                model="qwen3-asr",
-                sentence_id=sentence_id,
-                status="final",
-                text=result.text,
-                audio_seconds=result.audio_seconds,
-                elapsed_ms=result.elapsed_ms,
-                rtf=result.rtf,
-                raw_response=result.raw_response,
-            )
-            # 校正文本不可用时的回退：空文本/纯空白，或重复退化
-            # （0.6B 对含糊/无意义音频的常见行为：进入无限重复循环），
-            # 回退在线识别文本，避免前端显示成片的重复内容
-            corrected = (result.text or "").strip()
-            if not corrected:
-                final_text = prompt
-            elif _has_repetition_degeneration(corrected):
-                _logger.warning(
-                    "sentence %s 校正输出重复退化（len=%d），回退在线文本: %.40s",
-                    sentence_id,
-                    len(corrected),
-                    corrected,
-                )
-                final_text = prompt
-            else:
-                final_text = corrected
-            self._publish_event(
+            self._emit_offline_result(
                 sentence_id=sentence_id,
                 revision=revision,
-                status=EventStatus.FINAL,
-                text=final_text,
+                prompt=prompt,
                 timestamp_ms=timestamp_ms,
+                result=result,
+                error=error,
                 speaker=speaker,
             )
 
@@ -970,6 +1190,203 @@ class LanePipeline:
         task.add_done_callback(self._record_offline_task_done)
         self._offline_tail = task
         self._increment_metrics(offline_requests=1)
+
+    async def _run_qwen_offline(
+        self,
+        *,
+        previous_task: asyncio.Task[None] | None,
+        backlog_count: int,
+        sentence_id: int,
+        revision: int,
+        prompt: str,
+        pcm: np.ndarray,
+        timestamp_ms: int,
+    ) -> None:
+        """Qwen3-ASR 离线校正快路径：背压降级 + 单路有界并发（默认 2 in-flight）+ 严格按句序发射。"""
+        skip_reason = _should_skip_qwen(pcm, prompt)
+        if skip_reason is not None:
+            _logger.debug(
+                "lane %d sentence %s skipped Qwen (%s, len=%d)",
+                self.stream_id,
+                sentence_id,
+                skip_reason,
+                pcm.size,
+            )
+            if previous_task is not None:
+                await previous_task
+            speaker_task = self._start_speaker_task(pcm)
+            speaker = await self._collect_speaker(speaker_task, sentence_id)
+            self._publish_event(
+                sentence_id=sentence_id,
+                revision=revision,
+                status=EventStatus.FINAL,
+                text=prompt,
+                timestamp_ms=timestamp_ms,
+                speaker=speaker,
+            )
+            return
+
+        if backlog_count >= self._offline_max_backlog:
+            _logger.warning(
+                "lane %d offline backlog=%d >= max=%d; sentence %s skipping Qwen (backpressure fallback)",
+                self.stream_id,
+                backlog_count,
+                self._offline_max_backlog,
+                sentence_id,
+            )
+            if previous_task is not None:
+                await previous_task
+            speaker_task = self._start_speaker_task(pcm)
+            speaker = await self._collect_speaker(speaker_task, sentence_id)
+            self._publish_event(
+                sentence_id=sentence_id,
+                revision=revision,
+                status=EventStatus.FINAL,
+                text=prompt,
+                timestamp_ms=timestamp_ms,
+                speaker=speaker,
+            )
+            return
+
+        # 若无前序未完成任务，则声纹与 Qwen 并行执行零额外延迟；
+        # 若前序仍在运行，则等前序完成后再顺序执行声纹，保证 SpeakerTracker 聚类完全确定。
+        speaker_task: asyncio.Task | None = None
+        if previous_task is None or previous_task.done():
+            speaker_task = self._start_speaker_task(pcm)
+
+        result = None
+        error: QwenRequestError | None = None
+        async with self._qwen_semaphore:
+            try:
+                result = await self.offline_recognizer.recognize(pcm=pcm, prompt=prompt)
+            except QwenRequestError as exc:
+                error = exc
+
+        if previous_task is not None:
+            await previous_task
+
+        if speaker_task is None:
+            speaker_task = self._start_speaker_task(pcm)
+        speaker = await self._collect_speaker(speaker_task, sentence_id)
+
+        self._emit_offline_result(
+            sentence_id=sentence_id,
+            revision=revision,
+            prompt=prompt,
+            timestamp_ms=timestamp_ms,
+            result=result,
+            error=error,
+            speaker=speaker,
+        )
+
+    def _emit_offline_result(
+        self,
+        *,
+        sentence_id: int,
+        revision: int,
+        prompt: str,
+        timestamp_ms: int,
+        result: Any,
+        error: QwenRequestError | None,
+        speaker: SpeakerInfo | None,
+    ) -> None:
+        if error is not None:
+            if self.on_qwen_error is not None:
+                self.on_qwen_error(
+                    QwenSentenceFailure(
+                        stream_id=self.stream_id,
+                        sentence_id=sentence_id,
+                        revision=revision,
+                        pending_text=prompt,
+                        timestamp_ms=timestamp_ms,
+                        request=error.failure.to_payload(),
+                    )
+                )
+            self._publish_event(
+                sentence_id=sentence_id,
+                revision=revision,
+                status=EventStatus.FINAL,
+                text=prompt,
+                timestamp_ms=timestamp_ms,
+                speaker=speaker,
+            )
+            return
+        if result is None:
+            self._publish_event(
+                sentence_id=sentence_id,
+                revision=revision,
+                status=EventStatus.FINAL,
+                text=prompt,
+                timestamp_ms=timestamp_ms,
+                speaker=speaker,
+            )
+            return
+
+        if self.on_qwen_success is not None:
+            self.on_qwen_success(sentence_id)
+        self.rtf_tracker.add(result.audio_seconds, result.elapsed_ms)
+        if self.rtf_writer is not None:
+            self.rtf_writer.record(
+                {
+                    "sentence_id": sentence_id,
+                    "audio_seconds": result.audio_seconds,
+                    "elapsed_ms": result.elapsed_ms,
+                    "rtf": result.rtf,
+                }
+            )
+        if result.timings is not None:
+            self.shared_timings_tracker.add(
+                result.timings,
+                audio_seconds=result.audio_seconds,
+            )
+            if self.shared_timing_writer is not None:
+                filtered = _filter_shared_timings(result.timings)
+                if filtered:
+                    self.shared_timing_writer.record(
+                        {
+                            "sentence_id": sentence_id,
+                            "audio_seconds": result.audio_seconds,
+                            **filtered,
+                        }
+                    )
+        self._record_model_output(
+            model="qwen3-asr",
+            sentence_id=sentence_id,
+            status="final",
+            text=result.text,
+            audio_seconds=result.audio_seconds,
+            elapsed_ms=result.elapsed_ms,
+            rtf=result.rtf,
+            raw_response=result.raw_response,
+        )
+        corrected = normalize_qwen_text(result.text or "")
+        anomaly = _detect_correction_anomaly(
+            corrected,
+            prompt=prompt,
+            audio_seconds=result.audio_seconds,
+        )
+        if not corrected:
+            final_text = prompt
+        elif anomaly is not None:
+            _logger.warning(
+                "sentence %s correction anomaly=%s (len=%d, audio=%.2fs), fallback: %.40s",
+                sentence_id,
+                anomaly,
+                len(corrected),
+                result.audio_seconds,
+                corrected,
+            )
+            final_text = prompt
+        else:
+            final_text = corrected
+        self._publish_event(
+            sentence_id=sentence_id,
+            revision=revision,
+            status=EventStatus.FINAL,
+            text=final_text,
+            timestamp_ms=timestamp_ms,
+            speaker=speaker,
+        )
 
     def _record_offline_task_done(self, task: asyncio.Task[None]) -> None:
         if task.cancelled():

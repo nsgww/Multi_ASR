@@ -5,6 +5,8 @@ import math
 import os
 from pathlib import Path
 
+from multi_stream_asr.asr.csc.config import CscConfig
+
 
 MIN_LANES = 1
 MAX_LANES = 8
@@ -14,7 +16,13 @@ DEFAULT_ONLINE_MODEL_DIR = Path(
     "/var/lib/models/speech/asr/"
     "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 )
+DEFAULT_PARAFORMER_MODEL_DIR = Path(
+    "/var/lib/models/speech/asr/sherpa-onnx-streaming-paraformer-zh"
+)
 DEFAULT_OFFLINE_MODEL_DIR = Path("/var/lib/models/speech/asr/qwen3asr")
+DEFAULT_PARAFORMER_MODEL_DIR = Path(
+    "/var/lib/models/speech/asr/sherpa-onnx-streaming-paraformer-zh"
+)
 DEFAULT_INPUT_DIR = Path(__file__).resolve().parent / "assets" / "wav16k"
 DEFAULT_VAD_MODEL_DIR = Path("/var/lib/models/speech/vad/silero-vad/v5")
 DEFAULT_OFFLINE_ASR_MODEL_DIR = Path("/var/lib/models/speech/asr/sensevoice")
@@ -28,6 +36,46 @@ DEFAULT_SPEAKER_MODEL_PATH = Path(
     "/var/lib/models/speech/speaker/"
     "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 )
+
+
+@dataclass(frozen=True)
+class ParaformerConfig:
+    """sherpa-onnx streaming Paraformer realtime ASR config."""
+
+    model_dir: Path = DEFAULT_PARAFORMER_MODEL_DIR
+    num_threads: int = 1
+    sample_rate: int = 16000
+    feature_dim: int = 80
+    provider: str = "cpu"
+    encoder_file: str = "encoder.int8.onnx"
+    decoder_file: str = "decoder.int8.onnx"
+
+
+@dataclass(frozen=True)
+class VadConfig:
+    """Silero VAD segmentation config."""
+
+    model_dir: Path = DEFAULT_VAD_MODEL_DIR
+    threshold: float = 0.12
+    loud_trigger: int = 1
+    min_silence: float = 0.5
+    min_speech: float = 0.3
+    pre_buffer: float = 0.5
+    max_utt: float = 25.0
+
+
+@dataclass(frozen=True)
+class RescoreConfig:
+    """SenseVoice 二遍重识别配置（走 offline-asr role）。"""
+
+    enabled: bool = False
+    model_dir: Path = DEFAULT_OFFLINE_ASR_MODEL_DIR
+    language: str = "zh"
+    use_itn: bool = True
+    num_threads: int = 1
+    provider: str = "cpu"
+    timeout_ms: int = 15000
+
 ZIPFORMER_WARMUP_AUDIO_PATH = (
     Path(__file__).resolve().parent / "assets" / "zipformer_warmup.wav"
 )
@@ -365,9 +413,11 @@ class SpeakerConfig:
 
     # 段长下限：短于这个长度提不出可靠声纹，直接沿用上一句
     min_duration_seconds: float = 1.2
-    # 多窗平均：混响下单窗不稳，切窗取均值
+    # 多窗平均：混响下单窗不稳，切窗取均值；限制最大窗数避免长句（15-25s）
+    # 跑几十次 CAM++ 把 FINAL 拖死，超限时均匀覆盖首中尾采样
     window_seconds: float = 1.5
     hop_seconds: float = 0.5
+    max_windows: int = int(os.getenv("SPEAKER_MAX_WINDOWS", "6"))
     # 首尾按能量裁剪的峰值比例（去混响拖尾）
     trim_floor_ratio: float = 0.25
 
@@ -404,6 +454,8 @@ class SpeakerConfig:
             raise ValueError("min_duration_seconds must be positive")
         if self.window_seconds <= 0 or self.hop_seconds <= 0:
             raise ValueError("window_seconds and hop_seconds must be positive")
+        if self.max_windows < 1:
+            raise ValueError("max_windows must be >= 1")
         if self.max_speakers < 1:
             raise ValueError("max_speakers must be >= 1")
 
@@ -416,6 +468,10 @@ class AppConfig:
     endpoint: EndpointConfig = field(default_factory=EndpointConfig)
     models: ModelConfig = field(default_factory=ModelConfig)
     shared_qwen: SharedQwenConfig = field(default_factory=SharedQwenConfig)
+    paraformer: ParaformerConfig = field(default_factory=ParaformerConfig)
+    vad: VadConfig = field(default_factory=VadConfig)
+    csc: CscConfig = field(default_factory=CscConfig)
+    rescore: RescoreConfig = field(default_factory=RescoreConfig)
     lane_inputs: tuple[LaneInputConfig, ...] = ()
     output_dir: Path = Path("output").resolve()
     verbose: bool = False

@@ -55,6 +55,7 @@ class OnlineRecognition:
     timestamp_ms: int
     is_endpoint: bool = False
     last_token_stream_s: float | None = None
+    first_token_stream_s: float | None = None
 
 
 def speaker_label(index: int) -> str:

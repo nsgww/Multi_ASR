@@ -329,7 +329,10 @@ async def _close_websockets(event_bus: FrontendEventBus) -> None:
 # OpenStore 换模对接：支持热加载回调的 role（speaker 声纹不在
 # current-roles.json 里，维持现状）。所有 role 的统一实现是重启本服务，
 # 启动时 apply_role_overrides 按 current-roles.json 加载新模型。
-RELOADABLE_ROLES = ("streaming-asr", "qwen3-asr", "vad", "kws", "offline-asr", "speaker")
+RELOADABLE_ROLES = (
+    "streaming-asr", "qwen3-asr", "vad", "kws", "offline-asr", "speaker",
+    "text-correction",
+)
 
 
 class RoleReloadRequest(BaseModel):
@@ -804,6 +807,9 @@ def create_app(
                 status_code=400, detail="window_seconds must be in [0, 3600]"
             )
         wakeup_settings.window_seconds = float(value)
+        set_window_fn = getattr(_live_manager(), "set_wakeup_window", None)
+        if callable(set_window_fn):
+            set_window_fn(wakeup_settings.window_seconds)
         return {
             "ok": True,
             "window_seconds": wakeup_settings.window_seconds,
@@ -981,6 +987,7 @@ def create_app(
                 window_seconds=cfg.window_seconds,
                 hop_seconds=cfg.hop_seconds,
                 trim_floor_ratio=cfg.trim_floor_ratio,
+                max_windows=cfg.max_windows,
             )
             app.state.speaker_embedder = embedder
         return embedder

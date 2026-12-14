@@ -94,6 +94,7 @@ class SherpaSpeakerEmbedder:
         sample_rate: int = 16000,
         window_seconds: float = 1.5,
         hop_seconds: float = 0.5,
+        max_windows: int = 6,
         trim_floor_ratio: float = 0.25,
     ) -> None:
         self._model_path = Path(model_path)
@@ -102,6 +103,7 @@ class SherpaSpeakerEmbedder:
         self._sample_rate = int(sample_rate)
         self._window = max(int(window_seconds * sample_rate), 1)
         self._hop = max(int(hop_seconds * sample_rate), 1)
+        self._max_windows = max(int(max_windows), 1)
         self._trim_floor_ratio = float(trim_floor_ratio)
         self._extractor = None
         self._load_failed = False
@@ -133,8 +135,14 @@ class SherpaSpeakerEmbedder:
         if audio.size <= self._window:
             return self._embed_window(extractor, audio)
 
+        starts = list(range(0, audio.size - self._window + 1, self._hop))
+        if len(starts) > self._max_windows:
+            # 均匀覆盖整句首/中/尾，把长句声纹推理次数锁死在上限内
+            indices = np.linspace(0, len(starts) - 1, self._max_windows, dtype=int)
+            starts = [starts[int(i)] for i in indices]
+
         vectors: list[np.ndarray] = []
-        for start in range(0, audio.size - self._window + 1, self._hop):
+        for start in starts:
             vec = self._embed_window(extractor, audio[start : start + self._window])
             if vec is not None:
                 vectors.append(vec)

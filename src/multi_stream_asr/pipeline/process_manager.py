@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from multi_stream_asr.asr.offline.shared_server import SHARED_LOG_PATH, SharedQwenServerManager
+from multi_stream_asr.asr.csc.client import CscServerManager
 from multi_stream_asr.audio.device import resolve_microphone_device
 from multi_stream_asr.audio.local_file import select_input_files, validate_wav_16k_mono_pcm
 from multi_stream_asr.config import (
@@ -261,6 +262,7 @@ class ProcessPipelineManager:
         self._resources_closed = False
         self._force_used = False
         self._shared_manager: SharedQwenServerManager | None = None
+        self._csc_manager: CscServerManager | None = None
         self._shared_watchdog_task: asyncio.Task[None] | None = None
         self._shared_stop_expected = False
         self._load_phase: str | None = None
@@ -332,14 +334,17 @@ class ProcessPipelineManager:
             self._load_phase = "loading_models"
             self._reset_for_load()
             try:
-                if not self._fake:
-                    self._shared_manager = SharedQwenServerManager(self._config)
-                    await asyncio.to_thread(self._shared_manager.start)
-                    self._shared_stop_expected = False
-                    self._shared_watchdog_task = asyncio.create_task(
-                        self._watch_shared_qwen(),
-                        name="asr-shared-qwen-watchdog",
-                    )
+                if not self._fake and self._config.csc.enabled and self._config.csc.auto_start:
+                    try:
+                        self._csc_manager = CscServerManager(self._config.csc)
+                        await asyncio.to_thread(self._csc_manager.start)
+                    except Exception as exc:
+                        if self._config.csc.strict_start:
+                            raise
+                        _logger.warning(
+                            "CSC service failed to start (%s); correction disabled", exc
+                        )
+                        self._csc_manager = None
                 if self._qwen_errors_enabled:
                     try:
                         self._qwen_errors.reset_for_model_load()
@@ -383,6 +388,9 @@ class ProcessPipelineManager:
                 await self._join_or_escalate()
                 await self._finish_readers_and_close()
                 await self._stop_shared_qwen()
+                if self._csc_manager is not None:
+                    await asyncio.to_thread(self._csc_manager.stop)
+                    self._csc_manager = None
                 raise self._failure from exc
             finally:
                 self._load_phase = None
@@ -554,6 +562,9 @@ class ProcessPipelineManager:
             )
         await self._finish_readers_and_close()
         await self._stop_shared_qwen()
+        if self._csc_manager is not None:
+            await asyncio.to_thread(self._csc_manager.stop)
+            self._csc_manager = None
         qwen_run_finished = await self._finish_qwen_run()
         if not qwen_run_finished:
             self._unload_result_latched = True

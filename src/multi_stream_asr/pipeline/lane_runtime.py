@@ -18,11 +18,12 @@ from multi_stream_asr.asr.kws.sherpa_kws import SherpaKeywordSpotter
 from multi_stream_asr.asr.kws.keywords_tool import find_invalid_keyword_tokens
 from multi_stream_asr.asr.offline.base import OfflineRecognitionResult
 from multi_stream_asr.asr.offline.qwen3asr import Qwen3AsrClient
+from multi_stream_asr.asr.offline.rescore import OfflineRescoreRecognizer
 from multi_stream_asr.asr.hotwords import load_hotwords, resolve_sherpa_hotwords
-from multi_stream_asr.asr.online.zipformer import (
-    ZipformerRecognizer,
-    write_zipformer_provider_config,
-)
+from multi_stream_asr.asr.online.sherpa_paraformer import SherpaParaformerRecognizer
+from multi_stream_asr.asr.online.zipformer import ZipformerRecognizer
+from multi_stream_asr.asr.online.zipformer import write_zipformer_provider_config
+from multi_stream_asr.asr.csc.client import CscClient
 from multi_stream_asr.audio.local_file import LocalWavSource
 from multi_stream_asr.audio.mic import MicrophoneSource
 from multi_stream_asr.audio.queue_source import QueueAudioSource
@@ -207,6 +208,8 @@ class LaneRuntime:
         self._online_recognizer: Any | None = None
         self._online_worker: OnlineConsumerWorker[Any] | None = None
         self._offline_recognizer: Any | None = None
+        self._text_corrector: CscClient | None = None
+        self._rescore_recognizer: OfflineRescoreRecognizer | None = None
         self._pipeline: LanePipeline | None = None
         self._source: Any | None = None
         self._runtime_stop_requested = False
@@ -217,6 +220,7 @@ class LaneRuntime:
         self._offline_closed = False
         self._lane_stopped_sent = False
         self._kws_spotter: SherpaKeywordSpotter | None = None
+        self._wakeup_window_override: float | None = None
         self._speaker_registry: VoiceprintRegistry | None = None
         self._speaker_embedder: SherpaSpeakerEmbedder | None = None
         self._latency_tracker = LatencyTracker()
@@ -289,37 +293,36 @@ class LaneRuntime:
         if self.process_config.fake:
             self._online_recognizer = _FakeOnlineRecognizer(self.lane)
             self._offline_recognizer = _FakeOfflineRecognizer(self.lane)
+            self._text_corrector = None
+            self._rescore_recognizer = None
         else:
-            provider_config = write_zipformer_provider_config(
-                model_dir=self.app_config.models.online_model_dir,
-                stream_id=self.lane.stream_id,
-                lanes=self.app_config.lanes,
-            )
-            if self.app_config.hotwords_online:
-                hotwords_bpe, hotwords = resolve_sherpa_hotwords(
-                    self.app_config.hotwords_file,
-                    self.app_config.models.online_model_dir / "tokens.txt",
-                )
-            else:
-                # 在线热词关闭（SpacemiT sherpa mbs 不生效）：只读词表注入 Qwen 精修
-                hotwords_bpe, hotwords = None, load_hotwords(
-                    self.app_config.hotwords_file
-                )
+            paraformer = self.app_config.paraformer
             self._online_worker = OnlineConsumerWorker(
-                name=f"asr-lane-{self.lane.stream_id}-zipformer-consumer",
-                factory=lambda: ZipformerRecognizer(
-                    self.app_config.models.online_model_dir,
-                    self.app_config.endpoint,
-                    provider_config=provider_config,
-                    hotwords_file=hotwords_bpe,
-                    hotwords_score=self.app_config.hotwords_score,
+                name=f"asr-lane-{self.lane.stream_id}-paraformer-consumer",
+                factory=lambda: SherpaParaformerRecognizer(
+                    paraformer.model_dir,
+                    num_threads=paraformer.num_threads,
+                    sample_rate=paraformer.sample_rate,
+                    feature_dim=paraformer.feature_dim,
+                    provider=paraformer.provider,
+                    encoder_file=paraformer.encoder_file,
+                    decoder_file=paraformer.decoder_file,
                 ),
             )
             self._online_recognizer = await self._online_worker.wait_until_loaded()
-            self._offline_recognizer = Qwen3AsrClient(
-                shared=self.app_config.shared_qwen,
-                hotwords=tuple(hotwords),
+            self._offline_recognizer = None
+            self._text_corrector = (
+                CscClient(self.app_config.csc)
+                if self.app_config.csc.enabled
+                else None
             )
+            self._rescore_recognizer = (
+                OfflineRescoreRecognizer(self.app_config.rescore)
+                if self.app_config.rescore.enabled
+                else None
+            )
+            if self._rescore_recognizer is not None:
+                await self._rescore_recognizer.warmup()
             await self._load_kws()
             self._load_speaker()
 
@@ -419,6 +422,7 @@ class LaneRuntime:
                 window_seconds=cfg.window_seconds,
                 hop_seconds=cfg.hop_seconds,
                 trim_floor_ratio=cfg.trim_floor_ratio,
+                max_windows=cfg.max_windows,
             )
             t0 = time.monotonic()
             self._speaker_embedder.embed(np.zeros(cfg.sample_rate // 2, dtype=np.float32))
@@ -497,6 +501,20 @@ class LaneRuntime:
         except Exception:
             _logger.exception("声纹库热重载失败 (lane=%d)", self.lane.stream_id)
 
+    def _apply_set_wakeup_window(self, command: dict[str, Any]) -> None:
+        raw = command.get("window_seconds")
+        if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+            return
+        value = max(0.0, float(raw))
+        self._wakeup_window_override = value
+        if self._pipeline is not None:
+            self._pipeline.set_wakeup_window(value)
+        _logger.info(
+            "lane %d wakeup window updated at runtime: %.1fs",
+            self.lane.stream_id,
+            value,
+        )
+
     async def _run_started(self, command: dict[str, Any]) -> None:
         self._reset_for_run()
         run_dir = Path(str(command["run_dir"]))
@@ -558,9 +576,19 @@ class LaneRuntime:
                 shared_timing_writer = DetailJsonlWriter(detail_dir / "shared_timing" / lane_filename)
                 self._event_loop_lag_writer = event_loop_lag_writer
             self._artifacts_created = True
-            if self._online_recognizer is None or self._offline_recognizer is None:
-                raise RuntimeError("lane recognizers are not loaded")
+            if self._online_recognizer is None:
+                raise RuntimeError("lane recognizer is not loaded")
             self._source = self._build_source(command)
+            kws_enabled = bool(command.get("kws_enabled", True))
+            wakeup_gate_in_lane = bool(command.get("wakeup_gate_in_lane", False))
+            cmd_window = command.get("wakeup_window_seconds")
+            if isinstance(cmd_window, (int, float)) and not isinstance(cmd_window, bool):
+                wakeup_window_seconds = float(cmd_window)
+            elif self._wakeup_window_override is not None:
+                wakeup_window_seconds = self._wakeup_window_override
+            else:
+                wakeup_window_seconds = self.app_config.wakeup_window_seconds
+
             self._pipeline = LanePipeline(
                 stream_id=self.lane.stream_id,
                 online_recognizer=self._online_recognizer,
@@ -585,12 +613,18 @@ class LaneRuntime:
                 ),
                 on_qwen_success=report_qwen_success,
                 on_qwen_error=report_qwen_error,
+                text_corrector=self._text_corrector,
+                rescore_recognizer=self._rescore_recognizer,
+                vad_config=self.app_config.vad,
                 kws_session=(
                     self._kws_spotter.create_session()
-                    if self._kws_spotter is not None
+                    if (kws_enabled and self._kws_spotter is not None)
                     else None
                 ),
                 on_kws=report_kws,
+                kws_enabled=kws_enabled,
+                wakeup_gate_in_lane=wakeup_gate_in_lane,
+                wakeup_window_seconds=wakeup_window_seconds,
                 speaker_tracker=self._create_speaker_tracker(),
                 on_speaker=report_speaker,
                 # 与 pipeline 默认一致：长会议收尾不能按单次 Qwen 120s 排整队
@@ -870,6 +904,9 @@ class LaneRuntime:
             if command_type == "reload_speaker":
                 self._apply_reload_speaker()
                 continue
+            if command_type == "set_wakeup_window":
+                self._apply_set_wakeup_window(command)
+                continue
             if command_type in allowed:
                 return dict(command)
 
@@ -889,6 +926,9 @@ class LaneRuntime:
                 continue
             if command_type == "reload_speaker":
                 self._apply_reload_speaker()
+                continue
+            if command_type == "set_wakeup_window":
+                self._apply_set_wakeup_window(command)
                 continue
             if command_type not in {"stop", "shutdown"}:
                 continue
@@ -916,6 +956,11 @@ class LaneRuntime:
             expected = now + interval_seconds
 
     async def _emit_metrics_snapshots(self, interval_seconds: float = 0.1) -> None:
+        if self.process_config.streaming:
+            # Web 会话池（ProcessPoolSessionManager）会忽略 metrics_snapshot，
+            # 跳过 10Hz 跨进程 pickle 推送，保留任务存活以满足监管逻辑。
+            await asyncio.Event().wait()
+            return
         while True:
             self.send("metrics_snapshot", self._metrics_payload(include_paths=False))
             await asyncio.sleep(interval_seconds)
@@ -987,6 +1032,16 @@ class LaneRuntime:
         if self._source is not None:
             try:
                 await self._source.stop()
+            except BaseException as exc:
+                errors.append(exc)
+        if self._text_corrector is not None:
+            try:
+                await self._text_corrector.close()
+            except BaseException as exc:
+                errors.append(exc)
+        if self._rescore_recognizer is not None:
+            try:
+                await self._rescore_recognizer.close()
             except BaseException as exc:
                 errors.append(exc)
         if self._offline_recognizer is not None:

@@ -96,43 +96,57 @@ class ZipformerRecognizer:
 
         self._recognizer: Any = self._call(_create)
         self._stream = self._call(self._recognizer.create_stream)
+        # 每次 create_stream() 新流内部 start_time 会归零，需维护单调累计偏移
+        # 使 first/last_token_stream_s 始终与 SegmentCache 的全局流时间轴对齐。
+        self._stream_time_offset_s: float = 0.0
+        self._current_stream_samples: int = 0
 
     def _call(self, fn: Callable[[], T]) -> T:
         with self._lock:
             return fn()
 
-    async def start_run(self) -> None:
+    def start_run_sync(self) -> None:
         def work() -> None:
             self._stream = self._recognizer.create_stream()
+            self._stream_time_offset_s = 0.0
+            self._current_stream_samples = 0
 
         self._call(work)
 
-    async def accept(self, frame: AudioFrame) -> OnlineRecognition | None:
+    async def start_run(self) -> None:
+        self.start_run_sync()
+
+    def accept_sync(self, frame: AudioFrame) -> OnlineRecognition | None:
         if frame.is_finish:
             return None
 
         def work() -> OnlineRecognition:
+            pcm_size = int(len(frame.pcm))
             self._stream.accept_waveform(self._sample_rate, frame.pcm)
+            self._current_stream_samples += pcm_size
             decode_count = 0
             while self._recognizer.is_ready(self._stream):
                 self._recognizer.decode_stream(self._stream)
                 decode_count += 1
 
+            first_token_stream_s: float | None = None
+            last_token_stream_s: float | None = None
             get_result_all = getattr(self._recognizer, "get_result_all", None)
             if get_result_all is None:
                 raw_result = self._recognizer.get_result(self._stream)
                 text = raw_result.text if hasattr(raw_result, "text") else str(raw_result)
-                last_token_stream_s = None
             else:
                 raw_result = get_result_all(self._stream)
                 text = raw_result.text if hasattr(raw_result, "text") else str(raw_result)
                 timestamps = list(getattr(raw_result, "timestamps", ()))
                 start_time = getattr(raw_result, "start_time", None)
-                last_token_stream_s = None
                 if timestamps and start_time is not None:
-                    candidate = float(start_time) + float(timestamps[-1])
-                    if math.isfinite(candidate):
-                        last_token_stream_s = candidate
+                    first_cand = self._stream_time_offset_s + float(start_time) + float(timestamps[0])
+                    last_cand = self._stream_time_offset_s + float(start_time) + float(timestamps[-1])
+                    if math.isfinite(first_cand):
+                        first_token_stream_s = first_cand
+                    if math.isfinite(last_cand):
+                        last_token_stream_s = last_cand
 
             is_endpoint = self._recognizer.is_endpoint(self._stream)
             if is_endpoint:
@@ -140,11 +154,13 @@ class ZipformerRecognizer:
                 # reset(stream) 在静音期触发后会让后续解码持续输出 blank
                 # （整句静默丢失，本地仿真稳定复现）；create_stream 无此问题。
                 # 注意此处已在 _call 序列化上下文内，直接调用避免嵌套死锁。
+                self._stream_time_offset_s += self._current_stream_samples / self._sample_rate
+                self._current_stream_samples = 0
                 self._stream = self._recognizer.create_stream()
 
             stripped = text.strip()
             if decode_count or stripped:
-                _logger.info(
+                _logger.debug(
                     "zipformer decode: stream=%d decode_count=%d text=%r endpoint=%s",
                     frame.stream_id,
                     decode_count,
@@ -160,22 +176,27 @@ class ZipformerRecognizer:
                 timestamp_ms=frame.timestamp_ms,
                 is_endpoint=is_endpoint,
                 last_token_stream_s=last_token_stream_s,
+                first_token_stream_s=first_token_stream_s,
             )
 
         return self._call(work)
 
-    async def reset(self) -> None:
+    async def accept(self, frame: AudioFrame) -> OnlineRecognition | None:
+        return self.accept_sync(frame)
+
+    def reset_sync(self) -> None:
         def work() -> None:
-            self._recognizer.reset(self._stream)
+            # 统一换新流，与端点切分保持一致，避免 sherpa reset(stream) 触发持续 blank
+            self._stream_time_offset_s += self._current_stream_samples / self._sample_rate
+            self._current_stream_samples = 0
+            self._stream = self._recognizer.create_stream()
 
         self._call(work)
 
-    async def flush(self) -> str | None:
-        """句尾冲刷（仅 vad_driven 模型实现，如 funasr paraformer）。
+    async def reset(self) -> None:
+        self.reset_sync()
 
-        把流内剩余音频以 is_final=True 解完并返回整句文本；
-        识别器不支持冲刷（zipformer）时返回 None，调用方忽略即可。"""
-
+    def flush_sync(self) -> str | None:
         def work() -> str | None:
             flush_stream = getattr(self._recognizer, "flush_stream", None)
             if flush_stream is None:
@@ -183,6 +204,13 @@ class ZipformerRecognizer:
             return flush_stream(self._stream)
 
         return self._call(work)
+
+    async def flush(self) -> str | None:
+        """句尾冲刷（仅 vad_driven 模型实现，如 funasr paraformer）。
+
+        把流内剩余音频以 is_final=True 解完并返回整句文本；
+        识别器不支持冲刷（zipformer）时返回 None，调用方忽略即可。"""
+        return self.flush_sync()
 
     async def close(self) -> None:
         def work() -> None:

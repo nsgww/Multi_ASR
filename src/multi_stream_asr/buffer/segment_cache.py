@@ -84,6 +84,29 @@ class SegmentCache:
         self._start_sample = cut_sample
         return head
 
+    def discard_before(self, stream_time_s: float) -> None:
+        """丢弃指定全局流时刻之前的音频（用于裁掉句前积攒的长静音）。"""
+        if not math.isfinite(stream_time_s) or stream_time_s <= self.start_time_s:
+            return
+        if stream_time_s >= self.end_time_s:
+            self.reset()
+            return
+        target_sample = int(round(stream_time_s * self.sample_rate))
+        to_drop = target_sample - self._start_sample
+        while to_drop > 0 and self._chunks:
+            first = self._chunks[0]
+            if to_drop >= first.size:
+                removed = int(first.size)
+                self._chunks.popleft()
+                self._samples -= removed
+                self._start_sample += removed
+                to_drop -= removed
+                continue
+            self._chunks[0] = first[to_drop:]
+            self._samples -= int(to_drop)
+            self._start_sample += int(to_drop)
+            break
+
     def reset(self) -> None:
         self._chunks.clear()
         self._samples = 0
