@@ -24,6 +24,9 @@ DEFAULT_MAX_TEMPERATURE = 0.5
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _NO_THINK_LEAK_RE = re.compile(r"^\s*/no_think\s*", flags=re.IGNORECASE)
+_EMPTY_TODO_TAIL_RE = re.compile(
+    r"(?:\n+|\s+)(?:#+\s*|\*\*)?待办事项(?:\*\*)?[：:\s]*[\(（]?无[\)）]?\s*$"
+)
 _SUMMARY_REPEAT_RE = re.compile(r"(.)\1{11,}|(.{3,30}?)\2{3,}")
 _LINE_NORM_RE = re.compile(r"[\s\-*•0-9.、，。？！：；:]+")
 
@@ -560,6 +563,7 @@ class SummaryClient:
         content = _THINK_UNCLOSED_RE.sub("", content)
         content = content.replace("</think>", "")
         content = _NO_THINK_LEAK_RE.sub("", content)
+        content = _EMPTY_TODO_TAIL_RE.sub("", content)
         return content.strip()
 
     @staticmethod

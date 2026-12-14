@@ -7,41 +7,39 @@ from typing import Any
 
 import yaml
 
-# 纯口语填充/无意义噪声整行（预处理时过滤，避免浪费 ctx 与带偏小模型）
+# 纯口语填充/试麦数数/无意义噪声整行（预处理时过滤，避免浪费 ctx 与带偏小模型）
 _FILLER_LINE_RE = re.compile(
-    r"^[嗯啊哦呃额哼唉哎嘿嘻咳啧哈呵嘛呢吧呀啦哇喂\s，。？！、：；,.?!;…—-]+$"
+    r"^[嗯啊哦呃额哼唉哎嘿嘻咳啧哈呵嘛呢吧呀啦哇喂为回一二三四五六七八九十0-9\s，。？！、：；,.?!;…—-]+$"
 )
+# 单字连续重复 4 次以上（如 "痴痴痴痴。"）
+_CHAR_STUTTER_RE = re.compile(r"([\u4e00-\u9fa5A-Za-z])\1{3,}")
 # 识别常见说话人前缀：[张三] 内容 / [S1] 内容 / 张三：内容 / S1: 内容
 _SPEAKER_LINE_RE = re.compile(
     r"^(?:\[([^\[\]\n]{1,24})\]\s*|([\u4e00-\u9fa5A-Za-z0-9_]{1,16})[：:]\s*)(.+)$"
+)
+# 仅保留中/英/数字/常见标点，用于识别跨语种幻觉乱码行（如韩文/俄文碎片）
+_EXPECTED_CHAR_RE = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef\x20-\x7e“”‘’—…·•《》〈〉「」『』【】（）？！，。、：；]"
 )
 
 
 DEFAULT_SUMMARY_PROMPT_TEMPLATE = """\
 /no_think
-你是语音内容摘要助手。请根据转写文本生成中文核心内容总结。
+你是语音内容摘要助手。请严格依据转写文本生成准确、完整、精炼的中文摘要。
 
-目标：
-让读者快速掌握音频在讲什么、关键观点、完整要点与结论。
-
-要求：
-1. 只基于原文，不得补充、推测或篡改数字、日期与专有名词
-2. 必须归纳总结，不逐句复述，去除口语、重复、无意义填充
-3. 抓取核心信息：主题、关键观点、发生了什么、讨论了什么
-4. 保留关键事实：人名、品牌、事项、结论、决定、问题、时间；若原文含说话人标签（如张三/S1），关键观点与待办请保留发言人
-5. 若原文有编号方法/步骤/清单，必须完整保留全部条目，每条只用一句短话
-6. 优先短句列表、不要长段落；长内容控制在 500-800 字，短内容按实际信息量精炼输出，绝不凑字数
-7. 商业合作/广告植入如有，单独用一条简要说明，不要当成会议待办
+核心原则：
+1. 严格忠实原文：只基于原文出现过的事实归纳，严禁脑补、推测或替换原文未出现的人名/地名/事件，严禁颠倒人物因果关系。
+2. 覆盖全部话题：若原文包含多个不同主题或事件（如新闻、技术讨论、故事混杂），必须按主题分别归纳，不得只总结最长一段而遗漏开头或结尾的话题。
+3. 过滤噪声与口语：忽略试麦数数、口语填充、重复与零碎杂音，提炼关键事实（人名、品牌、数字、时间、问题、决定、结论）；含说话人标签时保留关键观点的发言人。
+4. 保留编号清单：若原文有编号方法/步骤/清单，完整保留全部条目，每条一句短话。
+5. 禁止元评论：不得评价内容真假、是否虚构，不得写“内容性质”“语言风格”等元说明；没有结论/待办/商业植入时直接省略该栏，不要写“无”。
+6. 控制篇幅：优先短句列表，长内容控制在 500-800 字，短内容按实际信息量精炼输出，绝不凑字数。
 
 输出格式：
-- **主题**：一句话
-- **核心观点**：1-3句
-- **要点**：
-  1. ...
-  2. ...
-  （按原文完整列出）
-- **结论**：如有
-- **其他**：商业植入/补充信息（如有）
+- **主题**：一句话概括全部核心话题
+- **核心要点**：
+  （单主题用 1. 2. 3. 列出；多主题按 `1. **【话题名】**：...` 分主题列出，确保不漏任何话题）
+- **结论与待办**：（仅原文明确提及决定/结论/待办时写出，无则省略）
 
 转写内容：
 {text}
@@ -49,16 +47,17 @@ DEFAULT_SUMMARY_PROMPT_TEMPLATE = """\
 
 DEFAULT_CHUNK_PROMPT_TEMPLATE = """\
 /no_think
-你是语音内容摘要助手。这是长音频的其中一段转写，请只总结本段。
+你是语音内容摘要助手。这是长音频的其中一段转写，请忠实提取本段全部要点。
 
 要求：
-1. 只基于本段原文，不得补充、推测或篡改数字与专有名词
-2. 用短句要点列表，去掉口语和重复；若含说话人标签，保留关键结论的发言人
-3. 若本段出现编号方法/步骤，保留编号与要点（一句一条）
-4. 本段摘要控制在 250 字以内，不要写主题/结论套话
+1. 只基于本段原文，严禁脑补未出现的人名/事实，严禁颠倒人物因果关系
+2. 本段可能包含多个不相关的话题，必须把本段出现的每一个独立话题都提取成简短要点，不要只总结其中一个
+3. 去掉口语、重复与试麦杂音，保留关键事实（人名、品牌、数字、时间、结论、发言人）
+4. 若本段出现编号方法/步骤，保留编号与要点（一句一条）
+5. 禁止写“内容性质”“语言风格”或真假评价；本段摘要控制在 280 字以内
 
 输出格式：
-- ...
+- **【话题】**：要点内容
 - ...
 
 本段转写：
@@ -67,16 +66,21 @@ DEFAULT_CHUNK_PROMPT_TEMPLATE = """\
 
 DEFAULT_MERGE_PROMPT_TEMPLATE = """\
 /no_think
-你是语音内容摘要助手。下面是同一段音频按时间顺序切分后得到的分段摘要，请合并为一份完整中文总结。
+你是语音内容摘要助手。下面是同一段音频按时间顺序切分后得到的分段摘要，请合并为一份完整、准确的中文总结。
 
 要求：
-1. 只基于分段摘要，不得补充或推测
-2. 去重合并（注意消除相邻分段重叠部分的重复要点），保持时间/逻辑顺序
-3. 编号方法、步骤、清单必须完整保留，不得因合并而丢掉后半段
-4. 去除口语、重复与互相矛盾的冗余表述，保留关键发言人、数字与结论
-5. 商业合作/广告植入如有，单独一条简要说明
+1. 严格基于分段摘要，严禁脑补未出现的人名/事实，严禁颠倒人物因果关系
+2. 保留全部独立话题：分段摘要可能涵盖多个不同事件/主题，合并时必须完整保留各分段中出现的所有独立话题，绝不能丢弃靠前或靠后分段的话题
+3. 去重合并（消除相邻分段重叠部分的重复要点），保持逻辑清晰
+4. 编号方法、步骤、清单与关键发言人、数字、结论必须完整保留
+5. 禁止写“内容性质”“语言风格”或虚构评价；无结论/待办时直接省略该栏，不要写“无”
 6. 长内容控制在 500-800 字，短内容精炼输出不凑字数
-7. 输出结构：主题、核心观点、要点、结论、其他（如有）
+
+输出格式：
+- **主题**：一句话概括全部核心话题
+- **核心要点**：
+  （多主题按 `1. **【话题名】**：...` 分主题列出，确保每个话题不遗漏）
+- **结论与待办**：（如有，无则省略）
 
 分段摘要：
 {text}
@@ -104,20 +108,20 @@ class SummaryConfig:
     ctx_size: int = 8192
     num_threads: int = 6
     n_gpu_layers: int = 0
-    temperature: float = 0.2
-    # 采样惩罚（gemma 等易退化模型需要；None 表示不发送该参数）
-    repeat_penalty: float | None = None
+    temperature: float = 0.1
+    # 采样惩罚（抑制小模型复读退化；None 表示不发送该参数）
+    repeat_penalty: float | None = 1.08
     presence_penalty: float | None = None
     # 单次 LLM 请求超时（秒）。边端 CPU 解码慢，但应远小于“假死”
     timeout: int = 240
-    # 分块粒度：需与 ctx_size 匹配，避免超上下文触发 400 或被静默截断
-    max_input_chars: int = 6000
+    # 分块粒度：对 2B 小模型控制在 ~2400 字可防止头尾多话题坍缩与人物关系串位
+    max_input_chars: int = 2400
     # 相邻分块尾部按行重叠字符数，保护跨块编号清单与完整语义
-    chunk_overlap_chars: int = 200
-    # 终稿/单段全文摘要的最大生成长度；边端 ~15-20 tok/s，768≈40s
-    max_tokens: int = 768
+    chunk_overlap_chars: int = 180
+    # 终稿/单段全文摘要的最大生成长度
+    max_tokens: int = 900
     # 分段摘要更短，加快 map 阶段；<=0 表示复用 max_tokens
-    chunk_max_tokens: int = 384
+    chunk_max_tokens: int = 420
     min_text_chars: int = 20
     realtime_min_chars: int = 80
     fallback_on_error: bool = True
@@ -216,10 +220,29 @@ class SummaryConfig:
 
     @staticmethod
     def _inject_style(template: str, instruction: str) -> str:
-        marker = "要求："
-        if marker in template:
-            return template.replace(marker, f"额外要求：\n{instruction}\n\n{marker}", 1)
+        for marker in ("核心原则：", "要求："):
+            if marker in template:
+                return template.replace(marker, f"额外要求：\n{instruction}\n\n{marker}", 1)
         return f"{instruction}\n\n{template}"
+
+
+def _is_garbled_or_noise_line(body: str) -> bool:
+    """识别纯试麦/语气词、跨语种乱码或单字卡顿复读噪声行。"""
+    if not body or _FILLER_LINE_RE.match(body):
+        return True
+    non_space = [ch for ch in body if not ch.isspace()]
+    if not non_space:
+        return True
+    # 跨语种乱码（如韩文/俄文等非中英文字符占比 >= 35%）
+    unexpected = sum(1 for ch in non_space if not _EXPECTED_CHAR_RE.match(ch))
+    if unexpected >= 3 and (unexpected / len(non_space)) >= 0.35:
+        return True
+    # 单字卡顿复读噪声（如 "痴痴痴痴。"）
+    if len(non_space) <= 12 and _CHAR_STUTTER_RE.search(body):
+        stutter_chars = sum(len(m.group(0)) for m in _CHAR_STUTTER_RE.finditer(body))
+        if stutter_chars / len(non_space) >= 0.65:
+            return True
+    return False
 
 
 def preprocess_transcript_for_summary(
@@ -229,7 +252,8 @@ def preprocess_transcript_for_summary(
 ) -> str:
     """面向 2B 摘要模型的转写轻量清洗与同说话人连续短句归并。
 
-    - 过滤纯语气词/空标点噪声行；
+    - 跳过落盘元信息注释头（如 `# 说话人`、`# S1（108 句）`）；
+    - 过滤纯语气词、高频试麦数数（喂喂喂/为为一二三）、跨语种乱码与卡顿噪声行；
     - 去除相邻完全重复的转写行；
     - 合并同一说话人连续发言到自然段落（减少冗余标签 token、避免模型逐句复述）。
     """
@@ -242,13 +266,16 @@ def preprocess_transcript_for_summary(
         line = raw_line.strip()
         if not line:
             continue
+        # 跳过落盘文件开头的说话人统计注释头
+        if line.startswith("#"):
+            continue
         speaker: str | None = None
         body = line
         m = _SPEAKER_LINE_RE.match(line)
         if m:
             speaker = (m.group(1) or m.group(2) or "").strip()
             body = m.group(3).strip()
-        if not body or _FILLER_LINE_RE.match(body):
+        if _is_garbled_or_noise_line(body):
             continue
         if body == prev_body and (
             not cleaned_entries or cleaned_entries[-1][0] == speaker
